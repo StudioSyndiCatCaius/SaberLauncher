@@ -1,0 +1,1745 @@
+package saber
+
+import "base:runtime"
+import "core:fmt"
+import "core:os"
+import "core:path/filepath"
+import "core:slice"
+import "core:strings"
+import "core:sync"
+import "core:thread"
+import rl "vendor:raylib"
+
+// Install to Library (a game card's X / right-click actions menu): copies a game off an
+// inserted disc or drive, so it plays without the media.
+//
+//   PS1 disc             games_roms/ps1/<Title>/<serial>.bin + .cue   (more discs of it: + <Title>.m3u)
+//   PS2 / PSP disc       games_roms/<ps2|psp>/<Title>/<serial>.iso
+//   burned DC CD-R       games_roms/dc/<Title>/trackNN.bin + disc.cue
+//   ROM / disc image     games_roms/<platform>/<file>   (a .cue brings the files it lists)
+//   _Saber game          games/<folder>   (or games_roms/<platform>/<folder> when it has rom=)
+//
+// Discs get _Saber/saber.ini with platform=, serial=, rom= (+ mod= for burned discs), which
+// game_from_folder turns into a libretro game sharing the physical disc's memory card.
+// The copy runs on a worker thread with its own drive handle, so the live disc reader (`cd`)
+// stays free for a game on another drive. Files are written as *.part and renamed once
+// complete: a cancelled or failed install leaves nothing behind.
+
+INSTALL_PART :: ".part"
+INSTALL_CHUNK :: 512 * 1024
+INSTALL_CANCELLED :: COPY_CANCELLED
+INSTALL_CARD_SEC :: 5.0 // "Installed" / "Install Stopped" stays this long
+INSTALL_SPARE :: 64 * 1024 * 1024 // free space kept on top of the game's size
+
+Install_Kind :: enum {
+	Disc,   // PS1 / PS2 / PSP disc -> image
+	Dc,     // burned Dreamcast CD-R -> tracks
+	Folder, // a _Saber game folder
+	Rom,    // a ROM file or disc image
+}
+
+Install_Job :: struct {
+	worker:      ^thread.Thread,
+	running:     bool,
+	done:        bool, // atomic: the worker finished
+	cancel:      bool, // atomic
+	ejected:     bool, // the disc left the drive mid-install
+	kind:        Install_Kind,
+	letter:      u8, // discs
+	platform:    Retro_Platform,
+	game_root:   string, // Game.root of the card being installed
+	title:       string,
+	serial:      string,
+	mod_name:    string,
+	src:         string, // Folder: the game folder; Rom: the file
+	box:         string, // discs: art copied into _Saber
+	dest:        string, // Disc / Dc / Folder: the game folder; Rom: the platform folder
+	buf:         []u8,   // worker's copy buffer
+	done_bytes:  i64,    // atomic
+	total_bytes: i64,    // atomic
+	started:     f64,
+	err:         string, // set by the worker; "" = success
+	// progress card
+	card_t:      f32,
+	ended_at:    f64,
+	ended_ok:    bool,
+	ended_buf:   [192]u8,
+	ended_msg:   string,
+}
+
+install: Install_Job
+
+// A folder / file name from a title: no Windows-reserved characters, no trailing dots or spaces.
+install_name :: proc(s: string) -> string {
+	n := strings.trim_right(safe_file_name(s), ". ")
+	return n != "" ? n : "Game"
+}
+
+// What installing `g` means; why != "" explains a game that can't be installed.
+install_kind :: proc(g: ^Game) -> (kind: Install_Kind, ok: bool, why: string) {
+	if !g.from_drive do return
+	switch {
+	case g.saber_dir != "": return .Folder, true, ""
+	case g.rom_path != "": return .Rom, true, ""
+	case g.disc_letter != 0 && g.platform == .DC:
+		if g.gdrom do return .Dc, false, "Pressed Dreamcast GD-ROMs can't be read by PC drives"
+		return .Dc, true, ""
+	case g.disc_letter != 0 && g.platform != .None: return .Disc, true, ""
+	}
+	return
+}
+
+// Where `g` goes (temp).
+install_dest :: proc(g: ^Game, kind: Install_Kind) -> string {
+	switch kind {
+	case .Disc, .Dc:
+		name := install_name(g.title)
+		// a burned (modded) disc never lands on top of the original's copy
+		if g.mod_name != "" do name = fmt.tprintf("%s (%s)", name, install_name(g.mod_name))
+		return tjoin({app.roms_dir, RETRO_PLATFORM_DIR[g.platform], name})
+	case .Rom: return tjoin({app.roms_dir, RETRO_PLATFORM_DIR[g.platform]})
+	case .Folder:
+		base := filepath.base(strings.trim_right(g.root, "\\/"))
+		if base == "" || base == "." || strings.has_suffix(base, ":") do base = g.title // a game in a drive's root
+		if g.platform != .None do return tjoin({app.roms_dir, RETRO_PLATFORM_DIR[g.platform], install_name(base)})
+		return tjoin({app.games_dir, install_name(base)})
+	}
+	return ""
+}
+
+install_disc_image :: proc(serial: string, p: Retro_Platform) -> string {
+	return fmt.tprintf("%s%s", install_name(serial), p == .PS1 ? ".cue" : ".iso")
+}
+
+// `g` is already in the library.
+install_exists :: proc(g: ^Game, kind: Install_Kind) -> bool {
+	dest := install_dest(g, kind)
+	switch kind {
+	case .Disc: return os.exists(tjoin({dest, install_disc_image(g.disc_serial, g.platform)}))
+	case .Rom: return os.exists(tjoin({dest, filepath.base(g.rom_path)}))
+	case .Dc, .Folder: return os.exists(dest)
+	}
+	return false
+}
+
+// The disc in this game's drive is being copied: playing it now would fight over the drive.
+install_busy_with :: proc(g: ^Game) -> bool {
+	if !install.running || !g.from_drive do return false
+	if install.kind == .Disc || install.kind == .Dc do return g.disc_letter != 0 && g.disc_letter == install.letter
+	return false
+}
+
+install_is :: proc(g: ^Game) -> bool {
+	return install.running && g.root == install.game_root
+}
+
+install_start :: proc(g: ^Game) -> (ok: bool, err: string) {
+	if install.running do return false, fmt.tprintf("Already installing %s", install.title)
+	kind, can, why := install_kind(g)
+	if !can do return false, why != "" ? why : "Only games on inserted discs and drives can be installed"
+	install_free()
+	install.kind = kind
+	install.letter = g.disc_letter
+	install.platform = g.platform
+	install.game_root = strings.clone(g.root)
+	install.title = strings.clone(g.title)
+	install.serial = strings.clone(g.disc_serial)
+	install.mod_name = strings.clone(g.mod_name)
+	install.src = strings.clone(kind == .Rom ? g.rom_path : g.root)
+	if (kind == .Disc || kind == .Dc) && g.box_file != "" && os.exists(g.box_file) do install.box = strings.clone(g.box_file)
+	install.dest = strings.clone(install_dest(g, kind))
+	install.ejected = false
+	install.started = rl.GetTime()
+	install.ended_at = 0
+	sync.atomic_store(&install.done_bytes, 0)
+	sync.atomic_store(&install.total_bytes, 0)
+	sync.atomic_store(&install.cancel, false)
+	sync.atomic_store(&install.done, false)
+	install.running = true
+	install.worker = thread.create_and_start_with_data(&install, install_worker)
+	return true, ""
+}
+
+install_free :: proc() {
+	delete(install.game_root)
+	delete(install.title)
+	delete(install.serial)
+	delete(install.mod_name)
+	delete(install.src)
+	delete(install.box)
+	delete(install.dest)
+	delete(install.err)
+	install.game_root, install.title, install.serial, install.mod_name = "", "", "", ""
+	install.src, install.box, install.dest, install.err = "", "", "", ""
+}
+
+install_cancel :: proc() {
+	if install.running do sync.atomic_store(&install.cancel, true)
+}
+
+// Main loop: watches for an ejected disc and picks up a finished install.
+install_update :: proc() {
+	if !install.running do return
+	if install.kind == .Disc || install.kind == .Dc {
+		if _, present, polled := media_volume(install.letter); polled && !present && !install.ejected {
+			install.ejected = true
+			install_cancel()
+		}
+	}
+	if !sync.atomic_load(&install.done) do return
+	thread_end(&install.worker)
+	install.running = false
+	install.ended_at = rl.GetTime()
+	install.ended_ok = install.err == ""
+	switch {
+	case install.ended_ok:
+		lib := install.kind == .Folder && install.platform == .None ? "GAMES" : "GAMES (games_roms)"
+		install.ended_msg = fmt.bprintf(install.ended_buf[:], "%s  ·  now in %s", install.title, lib)
+		rescan_library()
+		update_scan_message()
+		sfx_click()
+	case install.ejected:
+		install.ended_msg = fmt.bprintf(install.ended_buf[:], "The disc was removed")
+		sfx_back()
+	case install.err == INSTALL_CANCELLED:
+		install.ended_msg = fmt.bprintf(install.ended_buf[:], "Cancelled  ·  nothing was kept")
+		sfx_back()
+	case:
+		install.ended_msg = fmt.bprintf(install.ended_buf[:], "%s", install.err)
+		sfx_back()
+	}
+	set_status("%s: %s", install.ended_ok ? "Installed" : "Install stopped", install.ended_msg)
+}
+
+install_shutdown :: proc() {
+	if install.worker == nil do return
+	install_cancel() // the worker removes its partial files
+	thread_end(&install.worker)
+	install.running = false
+}
+
+// ---------------------------------------------------------------------------
+// Worker
+
+install_worker :: proc(data: rawptr) {
+	j := (^Install_Job)(data)
+	context = runtime.default_context()
+	defer sync.atomic_store(&j.done, true)
+	defer free_all(context.temp_allocator)
+	j.buf = make([]u8, INSTALL_CHUNK)
+	defer {
+		delete(j.buf)
+		j.buf = nil
+	}
+	err: string
+	switch j.kind {
+	case .Disc:   err = install_disc(j)
+	case .Dc:     err = install_dc(j)
+	case .Folder: err = install_folder(j)
+	case .Rom:    err = install_rom(j)
+	}
+	if err == "" && sync.atomic_load(&j.cancel) do err = INSTALL_CANCELLED
+	if err != "" do j.err = strings.clone(err)
+}
+
+install_cancelled :: proc(j: ^Install_Job) -> bool {
+	return sync.atomic_load(&j.cancel)
+}
+
+install_add :: proc(j: ^Install_Job, n: int) {
+	sync.atomic_add(&j.done_bytes, i64(n))
+}
+
+// "" = enough room in `dir` (which exists) for `need` bytes.
+install_check_space :: proc(dir: string, need: i64) -> string {
+	if free, ok := disk_free_bytes(dir); ok && free < need + INSTALL_SPARE {
+		return fmt.tprintf("Not enough space: needs %s, %s free", fmt_bytes(need), fmt_bytes(free))
+	}
+	return ""
+}
+
+install_bad_sector :: proc(lba: int) -> string {
+	return fmt.tprintf("Couldn't read sector %d (scratched or dirty disc?)", lba)
+}
+
+// The last two sectors of a data track before an audio track / the lead-out: many drives
+// refuse them (run-out blocks), and images carry them as zeros anyway.
+install_runout :: proc(toc: ^Cd_Toc, lba: int) -> bool {
+	for ti in 0 ..< toc.count {
+		next := ti + 1 < toc.count ? toc.tracks[ti + 1].lba : toc.leadout
+		if !toc.tracks[ti].audio && lba >= next - 2 && lba < next do return true
+	}
+	return false
+}
+
+// PS1 / PS2 / PSP disc -> <serial>.bin + .cue (PS1) or <serial>.iso, then the game's saber.ini.
+install_disc :: proc(j: ^Install_Job) -> string {
+	h, opened := disc_open(j.letter)
+	if !opened do return fmt.tprintf("Couldn't open the disc in %c:", j.letter)
+	defer disc_close(h)
+
+	// PS1 gets raw sectors behind a .cue; PS2 / PSP a plain .iso (the same split retro_play uses)
+	raw := j.platform == .PS1
+	toc: Cd_Toc
+	cooked := false
+	sectors: int
+	if raw {
+		toc_ok: bool
+		if toc, toc_ok = cd_read_toc(h); !toc_ok do return "Couldn't read the disc's table of contents"
+		cooked = disc_profile(h) >= 0x10 // a PS1 game on DVD media: only 2048-byte reads exist
+		sectors = toc.leadout
+	} else {
+		pvd_ok: bool
+		if sectors, pvd_ok = iso_volume_sectors(h); !pvd_ok do return "Couldn't read the disc's file system"
+	}
+	sector := raw ? RAW_SECTOR : ISO_SECTOR
+	total := i64(sectors) * i64(sector)
+	sync.atomic_store(&j.total_bytes, total)
+
+	dir := j.dest
+	new_dir := !os.exists(dir)
+	if os.make_directory_all(dir) != nil do return "Couldn't create the game folder"
+	success := false
+	defer if !success && new_dir do os.remove_all(dir)
+	if e := install_check_space(dir, total); e != "" do return e
+
+	base := install_name(j.serial)
+	image := fmt.tprintf("%s%s", base, raw ? ".bin" : ".iso")
+	image_path := tjoin({dir, image})
+	part := strings.concatenate({image_path, INSTALL_PART}, context.temp_allocator)
+	f, ferr := os.open(part, {.Write, .Create, .Trunc})
+	if ferr != nil do return "Couldn't write the disc image"
+	err := raw ? install_read_raw(j, h, &toc, cooked, sectors, f) : install_read_iso(j, h, sectors, f)
+	os.close(f)
+	if err != "" {
+		os.remove(part)
+		return err
+	}
+	if os.rename(part, image_path) != nil {
+		os.remove(part)
+		return "Couldn't finish the disc image"
+	}
+	entry := image
+	if raw {
+		cue := cd_cue_text(&toc, image)
+		defer delete(cue)
+		entry = fmt.tprintf("%s.cue", base)
+		if os.write_entire_file(tjoin({dir, entry}), cue) != nil do return "Couldn't write the .cue"
+	}
+	if e := install_write_disc_ini(j, dir, entry); e != "" do return e
+	success = true
+	return ""
+}
+
+install_read_raw :: proc(j: ^Install_Job, h: Disc_Handle, toc: ^Cd_Toc, cooked: bool, sectors: int, f: ^os.File) -> string {
+	buf := j.buf[:CACHE_BLOCK * RAW_SECTOR]
+	for lba := 0; lba < sectors; lba += CACHE_BLOCK {
+		if install_cancelled(j) do return INSTALL_CANCELLED
+		n := min(CACHE_BLOCK, sectors - lba)
+		if cd_read_sectors(h, toc, cooked, lba, n, buf) >= 0 {
+			// one by one: some drives only refuse the run-out sectors inside a bigger read
+			for k in 0 ..< n {
+				if cd_read_sectors(h, toc, cooked, lba + k, 1, buf[k * RAW_SECTOR:]) >= 0 && !install_runout(toc, lba + k) {
+					return install_bad_sector(lba + k)
+				}
+			}
+		}
+		if _, e := os.write(f, buf[:n * RAW_SECTOR]); e != nil do return "Couldn't write the disc image (disk full?)"
+		install_add(j, n * RAW_SECTOR)
+	}
+	return ""
+}
+
+install_read_iso :: proc(j: ^Install_Job, h: Disc_Handle, sectors: int, f: ^os.File) -> string {
+	read :: proc(h: Disc_Handle, lba: int, buf: []u8) -> bool {
+		for _ in 0 ..< 3 do if disc_read_user(h, lba, buf) do return true
+		return false
+	}
+	run := len(j.buf) / ISO_SECTOR
+	for lba := 0; lba < sectors; lba += run {
+		if install_cancelled(j) do return INSTALL_CANCELLED
+		n := min(run, sectors - lba)
+		chunk := j.buf[:n * ISO_SECTOR]
+		if !read(h, lba, chunk) {
+			// find the sector that fails, so the error can name it
+			for k in 0 ..< n {
+				if !read(h, lba + k, chunk[k * ISO_SECTOR:][:ISO_SECTOR]) do return install_bad_sector(lba + k)
+			}
+		}
+		if _, e := os.write(f, chunk); e != nil do return "Couldn't write the disc image (disk full?)"
+		install_add(j, len(chunk))
+	}
+	return ""
+}
+
+// Writes (or updates, for another disc of the same game) _Saber/saber.ini in `dir`.
+install_write_disc_ini :: proc(j: ^Install_Job, dir, entry: string) -> string {
+	saber := tjoin({dir, "_Saber"})
+	if os.make_directory_all(saber) != nil do return "Couldn't create the game's _Saber folder"
+	ini_path := tjoin({saber, "saber.ini"})
+	serial := j.serial
+	box, rom_keep := "", ""
+	if old, e := os.read_entire_file(ini_path, context.temp_allocator); e == nil {
+		// the first disc installed keeps naming the game (save states are per serial)
+		if v, found := ini_get(string(old), "serial"); found && v != "" do serial = v
+		if v, found := ini_get(string(old), "box"); found do box = v
+		// PS2 / PSP: another disc of the game doesn't take over from the first (no .m3u there)
+		if v, found := ini_get(string(old), "rom"); found && v != "" && j.platform != .PS1 && os.exists(tjoin({dir, v})) do rom_keep = v
+	}
+	rom := rom_keep != "" ? rom_keep : entry
+	if j.platform == .PS1 {
+		if m3u, multi := install_write_m3u(j, dir); multi do rom = m3u
+	}
+	if j.box != "" {
+		ext := ascii_lower(filepath.ext(j.box), context.temp_allocator)
+		name := fmt.tprintf("box%s", ext != "" ? ext : ".png")
+		if os.copy_file(tjoin({saber, name}), j.box) == nil do box = name
+	}
+	sb := strings.builder_make(context.temp_allocator)
+	fmt.sbprintf(&sb, "[game]\ntitle=%s\ntags=%s\nplatform=%s\nserial=%s\nrom=%s\n", j.title, RETRO_PLATFORM_NAME[j.platform], RETRO_PLATFORM_DIR[j.platform], serial, rom)
+	if box != "" do fmt.sbprintf(&sb, "box=%s\n", box)
+	if j.mod_name != "" do fmt.sbprintf(&sb, "mod=%s\n", j.mod_name)
+	if os.write_entire_file(ini_path, strings.to_string(sb)) != nil do return "Couldn't write the game's saber.ini"
+	return ""
+}
+
+// More than one disc of a PS1 game in `dir`: <Title>.m3u lists them, in the order they were
+// installed (disc 1 first, as a rule). Returns its name.
+install_write_m3u :: proc(j: ^Install_Job, dir: string) -> (name: string, multi: bool) {
+	cues := make([dynamic]string, context.temp_allocator)
+	if fis, err := os.read_all_directory_by_path(dir, context.temp_allocator); err == nil {
+		for fi in fis do if fi.type == .Regular && eq_fold(filepath.ext(fi.name), ".cue") do append(&cues, fi.name)
+	}
+	if len(cues) < 2 do return "", false
+	name = fmt.tprintf("%s.m3u", install_name(j.title))
+	order := make([dynamic]string, context.temp_allocator)
+	has :: proc(list: []string, s: string) -> bool {
+		for v in list do if eq_fold(v, s) do return true
+		return false
+	}
+	if old, e := os.read_entire_file(tjoin({dir, name}), context.temp_allocator); e == nil {
+		it := string(old)
+		for line in strings.split_lines_iterator(&it) {
+			l := strings.trim_space(line)
+			if l != "" && has(cues[:], l) && !has(order[:], l) do append(&order, l)
+		}
+	}
+	for c in cues do if !has(order[:], c) do append(&order, c)
+	if os.write_entire_file(tjoin({dir, name}), strings.join(order[:], "\r\n", context.temp_allocator)) != nil do return "", false
+	return name, true
+}
+
+// Burned Dreamcast CD-R -> trackNN.bin + disc.cue in the game folder.
+install_dc :: proc(j: ^Install_Job) -> string {
+	h, opened := disc_open(j.letter)
+	if !opened do return fmt.tprintf("Couldn't open the disc in %c:", j.letter)
+	defer disc_close(h)
+	part := strings.concatenate({j.dest, INSTALL_PART}, context.temp_allocator)
+	os.remove_all(part)
+	if os.make_directory_all(part) != nil do return "Couldn't create the game folder"
+	success := false
+	defer if !success do os.remove_all(part)
+	if toc, ok := cd_read_toc(h); ok {
+		sync.atomic_store(&j.total_bytes, i64(toc.leadout) * RAW_SECTOR)
+		if e := install_check_space(part, i64(toc.leadout) * RAW_SECTOR); e != "" do return e
+	}
+	progress :: proc(data: rawptr, done, total: int) -> bool {
+		j := (^Install_Job)(data)
+		sync.atomic_store(&j.total_bytes, i64(total) * RAW_SECTOR)
+		sync.atomic_store(&j.done_bytes, i64(done) * RAW_SECTOR)
+		return !install_cancelled(j)
+	}
+	cue, ok, err := dc_rip(h, part, progress, j, strict = true)
+	if !ok do return err
+	delete(cue)
+	if e := install_write_disc_ini(j, part, "disc.cue"); e != "" do return e
+	if os.exists(j.dest) && os.remove_all(j.dest) != nil do return "Couldn't replace the installed copy"
+	if os.rename(part, j.dest) != nil do return "Couldn't finish the install"
+	success = true
+	return ""
+}
+
+// A _Saber game folder. A reinstall copies over the installed one, so saves and settings kept
+// inside the game folder survive; a new install is copied to <folder>.part, then renamed.
+install_folder :: proc(j: ^Install_Job) -> string {
+	total := install_tree_size(j.src, true)
+	sync.atomic_store(&j.total_bytes, total)
+	parent := filepath.dir(j.dest)
+	if os.make_directory_all(parent) != nil do return "Couldn't create the library folder"
+	if e := install_check_space(parent, total); e != "" do return e
+	if os.exists(j.dest) do return install_copy_tree(j, j.src, j.dest, true)
+	part := strings.concatenate({j.dest, INSTALL_PART}, context.temp_allocator)
+	os.remove_all(part)
+	if e := install_copy_tree(j, j.src, part, true); e != "" {
+		os.remove_all(part)
+		return e
+	}
+	if os.rename(part, j.dest) != nil {
+		os.remove_all(part)
+		return "Couldn't finish the install"
+	}
+	return ""
+}
+
+// Not copied: the drive's own system folders, other _Saber games inside this one (a game in a
+// drive's root sits next to the drive's other games), and the play history.
+install_skip :: proc(fi: os.File_Info, top, in_saber: bool) -> bool {
+	if top && (fi.name == "System Volume Information" || strings.has_prefix(fi.name, "$")) do return true
+	if fi.type == .Directory && fi.name != "_Saber" && os.exists(tjoin({fi.fullpath, "_Saber", "saber.ini"})) do return true
+	if in_saber && eq_fold(fi.name, "records.ini") do return true
+	return false
+}
+
+install_tree_size :: proc(dir: string, top: bool, in_saber := false) -> i64 {
+	fis, err := os.read_all_directory_by_path(dir, context.allocator)
+	if err != nil do return 0
+	defer os.file_info_slice_delete(fis, context.allocator)
+	total: i64
+	for fi in fis {
+		if install_skip(fi, top, in_saber) do continue
+		if fi.type == .Directory do total += install_tree_size(fi.fullpath, false, top && fi.name == "_Saber")
+		else if fi.type == .Regular do total += fi.size
+	}
+	return total
+}
+
+install_copy_tree :: proc(j: ^Install_Job, src, dst: string, top: bool, in_saber := false) -> string {
+	if os.make_directory_all(dst) != nil do return fmt.tprintf("Couldn't create %s", dst)
+	fis, err := os.read_all_directory_by_path(src, context.allocator)
+	if err != nil do return fmt.tprintf("Couldn't read %s", src)
+	defer os.file_info_slice_delete(fis, context.allocator)
+	for fi in fis {
+		if install_skip(fi, top, in_saber) do continue
+		out := tjoin({dst, fi.name})
+		if fi.type == .Directory {
+			if e := install_copy_tree(j, fi.fullpath, out, false, top && fi.name == "_Saber"); e != "" do return e
+		} else if fi.type == .Regular {
+			if e := install_copy_file(j, fi.fullpath, out); e != "" do return e
+		}
+	}
+	return ""
+}
+
+// Copies one file through <dst>.part.
+install_copy_file :: proc(j: ^Install_Job, src, dst: string) -> string {
+	return copy_file_part(src, dst, j.buf, &j.cancel, &j.done_bytes)
+}
+
+// A ROM (or a .cue and the files it lists) into games_roms/<platform>/.
+install_rom :: proc(j: ^Install_Job) -> string {
+	src_dir := filepath.dir(j.src)
+	names := make([dynamic]string, context.temp_allocator) // relative to src_dir
+	append(&names, filepath.base(j.src))
+	for n in disc_image_files(j.src) do if !filepath.is_abs(n) && !strings.contains(n, "..") do append(&names, n) // .cue / .gdi tracks
+	total: i64
+	for n in names {
+		if fi, e := os.stat(tjoin({src_dir, n}), context.temp_allocator); e == nil do total += fi.size
+		else do return fmt.tprintf("Missing %s next to the .cue", n)
+	}
+	sync.atomic_store(&j.total_bytes, total)
+	if os.make_directory_all(j.dest) != nil do return "Couldn't create the library folder"
+	if e := install_check_space(j.dest, total); e != "" do return e
+	created := make([dynamic]string, context.temp_allocator)
+	for n in names {
+		out := tjoin({j.dest, n})
+		os.make_directory_all(filepath.dir(out))
+		existed := os.exists(out)
+		if e := install_copy_file(j, tjoin({src_dir, n}), out); e != "" {
+			for c in created do os.remove(c) // a .cue without its tracks would show as a broken game
+			return e
+		}
+		if !existed do append(&created, out)
+	}
+	return ""
+}
+
+// ---------------------------------------------------------------------------
+// Actions menu (X / right-click on a Home or Games card)
+
+Game_Menu_Row :: enum {
+	Play,
+	Install,
+	Cancel_Install,
+	Browse, // file explorer on the card's drive (fileexplorer.odin)
+	Mods, // the game's Mods menu (mods.odin), when APP/mods has any for it
+	Plugin, // a plugin's game_actions row (Game_Menu_Item.action)
+	Delete, // Library only: removes the game's folder / ROM file (press twice)
+	Close,
+}
+
+Game_Menu_Item :: struct {
+	row:    Game_Menu_Row,
+	action: int, // .Plugin: index into plugin_game_actions
+}
+
+Game_Menu :: struct {
+	open:      bool,
+	t:         f32,
+	sel:       int,
+	screen:    Screen,
+	root_buf:  [512]u8,
+	root:      string, // the card's Game.root: drive scans replace the list, so it is looked up again
+	title_buf: [128]u8,
+	title:     string,
+	installed: bool, // already in the library: the row reads "Reinstall"
+	armed:     bool, // "Reinstall" pressed once
+	del_armed: bool, // "Delete from Library" pressed once
+	mods_on:   int,  // mods_count at open: the "Mods" row shows when mods_total > 0
+	mods_total: int,
+	play:      bool, // Play chosen: launched by game_menu_update, outside the draw pass
+	pick_disc: bool, // the disc picker of a multi-disc game (group_discs): one Play row per disc
+	disc:      int,  // the disc to play: 0 = the card's own, k = its discs[k - 1]; -1 = the card (may ask)
+}
+
+game_menu: Game_Menu
+
+game_menu_open :: proc(s: Screen, i: int) {
+	if input_locked() || i < 0 || i >= grid_count(s) do return
+	g := s == .Main ? &app.drive_games[i] : &app.library_games[i]
+	game_menu.screen = s
+	game_menu.root = fmt.bprint(game_menu.root_buf[:], g.root)
+	game_menu.title = fmt.bprint(game_menu.title_buf[:], g.title)
+	game_menu.sel = 0
+	game_menu.armed = false
+	game_menu.del_armed = false
+	kind, can, _ := install_kind(g)
+	game_menu.installed = can && install_exists(g, kind)
+	plugins_game_actions_collect(g)
+	game_menu.mods_on, game_menu.mods_total = mods_count(g)
+	game_menu.pick_disc = false
+	game_menu.open = true
+	sfx_click()
+}
+
+// Play on a multi-disc card: the same modal, listing its discs.
+disc_pick_open :: proc(s: Screen, i: int) {
+	if input_locked() || i < 0 || i >= grid_count(s) do return
+	g := s == .Main ? &app.drive_games[i] : &app.library_games[i]
+	game_menu.screen = s
+	game_menu.root = fmt.bprint(game_menu.root_buf[:], g.root)
+	game_menu.title = fmt.bprint(game_menu.title_buf[:], g.title)
+	game_menu.sel = 0
+	game_menu.armed = false
+	game_menu.del_armed = false
+	game_menu.pick_disc = true
+	game_menu.open = true
+	sfx_click()
+}
+
+// Disc k of a grouped card (0 = the card itself), nil if gone.
+game_disc :: proc(g: ^Game, k: int) -> ^Game {
+	if k <= 0 do return g
+	if k - 1 < len(g.discs) do return &g.discs[k - 1]
+	return nil
+}
+
+game_menu_game :: proc() -> ^Game {
+	list := game_menu.screen == .Main ? app.drive_games[:] : app.library_games[:]
+	for &g in list do if g.root == game_menu.root do return &g
+	return nil
+}
+
+game_menu_rows :: proc(g: ^Game) -> []Game_Menu_Item {
+	rows := make([dynamic]Game_Menu_Item, context.temp_allocator)
+	if game_menu.pick_disc {
+		for k in 0 ..= len(g.discs) do append(&rows, Game_Menu_Item{row = .Play, action = k})
+		append(&rows, Game_Menu_Item{row = .Close})
+		return rows[:]
+	}
+	append(&rows, Game_Menu_Item{row = .Play})
+	if install_is(g) {
+		append(&rows, Game_Menu_Item{row = .Cancel_Install})
+	} else if _, can, why := install_kind(g); can || why != "" {
+		append(&rows, Game_Menu_Item{row = .Install})
+	}
+	if g.from_drive && g.drive_letter >= 'A' && g.drive_letter <= 'Z' do append(&rows, Game_Menu_Item{row = .Browse})
+	if game_menu.mods_total > 0 do append(&rows, Game_Menu_Item{row = .Mods})
+	for _, i in plugin_game_actions do append(&rows, Game_Menu_Item{row = .Plugin, action = i})
+	if game_deletable(g) do append(&rows, Game_Menu_Item{row = .Delete})
+	append(&rows, Game_Menu_Item{row = .Close})
+	return rows[:]
+}
+
+game_menu_label :: proc(g: ^Game, item: Game_Menu_Item) -> string {
+	switch item.row {
+	case .Play:
+		if !game_menu.pick_disc do return len(g.discs) > 0 ? "Play…" : "Play"
+		d := game_disc(g, item.action)
+		if d == nil do return ""
+		label := d.disc_n > 0 ? fmt.tprintf("Disc %d", d.disc_n) : "Disc"
+		// two copies of one disc number (other region / dump): tell them apart by file
+		for k in 0 ..= len(g.discs) {
+			o := game_disc(g, k)
+			if k == item.action || o.disc_n != d.disc_n do continue
+			name := d.rom_name != "" ? d.rom_name : filepath.base(d.root)
+			label = fmt.tprintf("%s  ·  %s", label, name)
+			break
+		}
+		if game_suspended(d) do label = fmt.tprintf("%s  ·  Suspended", label)
+		return label
+	case .Install:
+		if game_menu.armed do return "Press Again to Reinstall"
+		return game_menu.installed ? "Reinstall" : "Install to Library"
+	case .Cancel_Install:
+		total := sync.atomic_load(&install.total_bytes)
+		if total <= 0 do return "Cancel Install"
+		return fmt.tprintf("Cancel Install (%d%%)", int(f64(sync.atomic_load(&install.done_bytes)) * 100 / f64(total)))
+	case .Browse: return "Browse Files"
+	case .Mods: return fmt.tprintf("Mods  ·  %d of %d on", game_menu.mods_on, game_menu.mods_total)
+	case .Plugin: return plugin_game_actions[item.action].name
+	case .Delete: return game_menu.del_armed ? "Press Again to Delete (can't be undone)" : "Delete from Library"
+	case .Close: return "Close"
+	}
+	return ""
+}
+
+game_menu_sub :: proc(g: ^Game) -> string {
+	if game_menu.pick_disc do return fmt.tprintf("%d discs  ·  choose the one to start", len(g.discs) + 1)
+	if install_is(g) do return "Installing to your library…"
+	if game_menu.del_armed do return "Warning: deletes the game's files and saves inside its folder"
+	kind, can, why := install_kind(g)
+	switch {
+	case !g.from_drive:
+		return g.platform != .None ? fmt.tprintf("%s  ·  in your library", RETRO_PLATFORM_NAME[g.platform]) : "In your library"
+	case !can && why != "": return why
+	case game_menu.installed: return "Already in your library  ·  reinstall to refresh it"
+	case kind == .Folder && g.platform == .None: return "Install copies it to GAMES"
+	case:
+		return fmt.tprintf("Install copies it to GAMES  ·  %s", RETRO_PLATFORM_NAME[g.platform])
+	}
+}
+
+// Start of handle_app_input: a game chosen from the menu (clicks arrive while drawing, and a
+// game runs its own frame loop). true = this frame's input was used.
+game_menu_update :: proc() -> bool {
+	if !game_menu.play do return false
+	game_menu.play = false
+	g := game_menu_game()
+	if g == nil do return true
+	if game_menu.disc < 0 && len(g.discs) > 0 {
+		for &list_g, i in (game_menu.screen == .Main ? app.drive_games[:] : app.library_games[:]) {
+			if &list_g == g do disc_pick_open(game_menu.screen, i)
+		}
+		return true
+	}
+	if d := game_disc(g, max(game_menu.disc, 0)); d != nil do play_game(d)
+	return true
+}
+
+game_menu_close :: proc() {
+	game_menu.open = false
+	sfx_back()
+}
+
+game_menu_input :: proc() {
+	g := game_menu_game()
+	if g == nil {
+		game_menu.open = false // its drive went away
+		return
+	}
+	rows := game_menu_rows(g)
+	game_menu.sel = clamp(game_menu.sel, 0, len(rows) - 1)
+	if nav_list(&game_menu.sel, len(rows)) {
+		game_menu.armed = false
+		game_menu.del_armed = false
+	}
+	if input.cancel || input.action || input.power {
+		game_menu_close()
+		return
+	}
+	if input.confirm do game_menu_choose(g, rows[game_menu.sel])
+}
+
+game_menu_choose :: proc(g: ^Game, item: Game_Menu_Item) {
+	switch item.row {
+	case .Play:
+		game_menu.open = false
+		game_menu.play = true
+		game_menu.disc = game_menu.pick_disc ? item.action : -1
+	case .Install:
+		if install.running {
+			set_status("Already installing %s  ·  one install at a time", install.title)
+			sfx_back()
+			return
+		}
+		if _, can, why := install_kind(g); !can {
+			set_status("%s", why)
+			sfx_back()
+			return
+		}
+		if game_menu.installed && !confirm_twice(&game_menu.armed) do return
+		if ok, err := install_start(g); !ok {
+			set_status("%s", err)
+			sfx_back()
+			return
+		}
+		set_status("Installing %s…", g.title)
+		game_menu.open = false
+		sfx_click()
+	case .Cancel_Install:
+		install_cancel()
+		set_status("Cancelling the install of %s…", install.title)
+		game_menu_close()
+	case .Browse:
+		game_menu.open = false
+		explorer_open(g)
+	case .Mods:
+		game_menu.open = false
+		mods_menu_open(g)
+	case .Plugin:
+		game_menu.open = false
+		sfx_click()
+		if msg := plugins_game_action_run(item.action); msg != "" do set_status("%s", msg)
+	case .Delete:
+		if !confirm_twice(&game_menu.del_armed) do return
+		title := fmt.tprint(g.title)
+		if ok, err := game_delete(g); !ok {
+			set_status("%s", err)
+			sfx_back()
+			return
+		}
+		set_status("Deleted %s", title)
+		game_menu_close()
+	case .Close: game_menu_close()
+	}
+}
+
+// path is strictly inside dir (case-insensitive, either slash).
+path_inside :: proc(path, dir: string) -> bool {
+	if dir == "" || len(path) <= len(dir) + 1 do return false
+	if !eq_fold(path[:len(dir)], dir) do return false
+	c := path[len(dir)]
+	return c == '\\' || c == '/'
+}
+
+// Only library games living under GAMES or games_roms can be deleted.
+game_deletable :: proc(g: ^Game) -> bool {
+	if g.from_drive || g.root == "" do return false
+	return path_inside(g.root, app.games_dir) || path_inside(g.root, app.roms_dir)
+}
+
+// Removes a library game (its folder, or the loose ROM file) and rescans GAMES.
+game_delete :: proc(g: ^Game) -> (bool, string) {
+	if !game_deletable(g) do return false, "This game can't be deleted"
+	if install.running do return false, "Wait for the current install to finish"
+	// a multi-disc card (group_discs) takes all of its discs with it
+	roots := make([dynamic]string, context.temp_allocator)
+	append(&roots, strings.clone(g.root, context.temp_allocator))
+	for &d in g.discs do if game_deletable(&d) do append(&roots, strings.clone(d.root, context.temp_allocator))
+	failed := false
+	for root in roots {
+		err: os.Error
+		if os.is_dir(root) {
+			err = os.remove_all(root)
+		} else {
+			err = os.remove(root)
+		}
+		if err != nil do failed = true
+	}
+	rescan_library()
+	if failed do return false, "Couldn't delete every file (is it in use?)"
+	return true, ""
+}
+
+draw_game_menu :: proc(w, h: f32) {
+	if !modal_fade(&game_menu.t, game_menu.open) do return
+	g := game_menu_game()
+	if g == nil {
+		game_menu.open = false
+		return
+	}
+	rows := game_menu_rows(g)
+	labels := make([]string, len(rows), context.temp_allocator)
+	for r, i in rows do labels[i] = game_menu_label(g, r)
+	if clicked := draw_modal_menu(game_menu.title, game_menu_sub(g), labels, game_menu.sel, game_menu.t, w, h, game_menu.open); clicked >= 0 {
+		if clicked != game_menu.sel {
+			game_menu.armed = false
+			game_menu.del_armed = false
+		}
+		game_menu.sel = clicked
+		game_menu_choose(g, rows[clicked])
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Progress card: bottom-right, above the drive card when both show
+
+draw_install_card :: proc(w, h: f32) {
+	now := rl.GetTime()
+	show := install.running || (install.ended_at > 0 && now - install.ended_at < INSTALL_CARD_SEC)
+	if !modal_fade(&install.card_t, show, 14) do return
+	t := install.card_t
+	r := toast_card(w, h, 440, 104, t, !install.running && !install.ended_ok)
+	if t < 0.5 do return
+
+	icon := rl.Vector2{r.x + 52, r.y + r.height * 0.5}
+	time := f32(now)
+	disc := install.kind == .Disc || install.kind == .Dc
+	if disc {
+		draw_spinning_disc(icon, 30, install.running ? time : 0)
+	} else {
+		draw_usb_stick(icon, 30, install.running ? time : 0)
+	}
+	tx := r.x + 100
+	tw := r.width - (tx - r.x) - 22
+	if !install.running {
+		draw_t(install.ended_ok ? "Installed" : "Install Stopped", tx, r.y + 24, 21, COL_TEXT)
+		draw_t_fit(install.ended_msg, tx, r.y + 56, tw, 15, COL_MUTED, false)
+		return
+	}
+	done := sync.atomic_load(&install.done_bytes)
+	total := sync.atomic_load(&install.total_bytes)
+	draw_t_fit(fmt.tprintf("Installing %s", install.title), tx, r.y + 18, tw, 19, COL_TEXT, false)
+	elapsed := now - install.started
+	line, frac := progress_line(done, total, elapsed > 2 && total > done ? f64(done) / max(elapsed, 0.001) : 0, "Preparing…")
+	if sync.atomic_load(&install.cancel) do line = "Cancelling…"
+	draw_t_fit(line, tx, r.y + 46, tw, 14, COL_MUTED, false)
+	draw_progress_bar({tx, r.y + r.height - 28, tw, 8}, frac)
+}
+
+// ======== bios ========
+
+// BIOS installer: a drive with a "bios" folder at its root gets an "Install BIOS" card on
+// Home. Playing it opens a menu of the consoles whose BIOS files were found there; picking
+// one copies its files to where the libretro cores look (APP/libretro/system/...).
+// Saber ships no BIOS: these are the user's own dumps, matched by file name (any case,
+// any subfolder of "bios").
+
+Bios_Known :: struct {
+	name:     string,         // canonical file name, as the cores expect it
+	platform: Retro_Platform,
+	dest:     string,         // folder under APP/libretro/system ("" = system itself)
+}
+
+// File names the cores in RETRO_CORES load (swanstation / mednafen, flycast, mGBA / gambatte /
+// SameBoy, melonDS, RPCS3, Genesis Plus GX, Mesen, Snes9x, mednafen PCE). PS2 BIOSes have no fixed
+// name: see bios_is_ps2.
+BIOS_KNOWN := [?]Bios_Known {
+	{"scph5500.bin", .PS1, ""}, {"scph5501.bin", .PS1, ""}, {"scph5502.bin", .PS1, ""},
+	{"scph1000.bin", .PS1, ""}, {"scph1001.bin", .PS1, ""}, {"scph3000.bin", .PS1, ""},
+	{"scph3500.bin", .PS1, ""}, {"scph7000.bin", .PS1, ""}, {"scph7001.bin", .PS1, ""},
+	{"scph7003.bin", .PS1, ""}, {"scph7502.bin", .PS1, ""}, {"scph101.bin", .PS1, ""},
+	{"psxonpsp660.bin", .PS1, ""}, {"ps1_rom.bin", .PS1, ""},
+	{"dc_boot.bin", .DC, "dc"}, {"dc_flash.bin", .DC, "dc"},
+	{"gba_bios.bin", .GBA, ""},
+	{"gb_bios.bin", .GB, ""}, {"dmg_boot.bin", .GB, ""}, {"sgb_bios.bin", .GB, ""}, {"sgb_boot.bin", .GB, ""},
+	{"gbc_bios.bin", .GBC, ""}, {"cgb_boot.bin", .GBC, ""},
+	{"bios7.bin", .NDS, ""}, {"bios9.bin", .NDS, ""}, {"firmware.bin", .NDS, ""},
+	{"dsi_bios7.bin", .NDS, ""}, {"dsi_bios9.bin", .NDS, ""}, {"dsi_firmware.bin", .NDS, ""}, {"dsi_nand.bin", .NDS, ""},
+	{"bios_MD.bin", .MD, ""}, {"bios_CD_U.bin", .MD, ""}, {"bios_CD_E.bin", .MD, ""}, {"bios_CD_J.bin", .MD, ""},
+	{"bios_U.sms", .SMS, ""}, {"bios_E.sms", .SMS, ""}, {"bios_J.sms", .SMS, ""},
+	{"bios.gg", .GG, ""},
+	{"disksys.rom", .NES, ""},
+	{"BS-X.bin", .SNES, ""}, {"STBIOS.bin", .SNES, ""},
+	{"syscard3.pce", .PCE, ""}, {"syscard2.pce", .PCE, ""}, {"syscard1.pce", .PCE, ""}, {"gexpress.pce", .PCE, ""},
+}
+
+PS2_BIOS_SIZE :: 4 * 1024 * 1024
+BIOS_MAX_DEPTH :: 3
+
+Bios_File :: struct {
+	src:       string,
+	name:      string, // installed as
+	platform:  Retro_Platform,
+	dest:      string, // full destination path
+	size:      i64,
+	installed: bool,   // an identical file is already there
+}
+
+// A PS2-family BIOS dump (retail consoles and PS2-based arcade boards like Namco System
+// 246/256): 4 MiB holding the ROMDIR "RESET" entry pcsx2 itself checks for. Any name: pcsx2
+// lists every valid image in system/pcsx2/bios.
+PS2_ROMDIR_SCAN :: 512 * 1024
+
+bios_is_ps2 :: proc(path, name: string, size: i64) -> bool {
+	if size != PS2_BIOS_SIZE do return false
+	ext := ascii_lower(filepath.ext(name), context.temp_allocator)
+	if ext != ".bin" && ext != ".rom0" && ext != ".rom" && ext != "" do return false
+	f, err := os.open(path)
+	if err != nil do return false
+	defer os.close(f)
+	buf := make([]u8, PS2_ROMDIR_SCAN, context.temp_allocator)
+	n, _ := os.read(f, buf)
+	return strings.contains(string(buf[:max(n, 0)]), "RESET\x00\x00\x00\x00\x00")
+}
+
+// A PS3 system update (.pup, "SCEUF" header), whatever it's called.
+bios_is_ps3 :: proc(path, name: string) -> bool {
+	if !eq_fold(filepath.ext(name), ".pup") do return false
+	f, err := os.open(path)
+	if err != nil do return false
+	defer os.close(f)
+	head: [5]byte
+	n, _ := os.read(f, head[:])
+	return n == 5 && string(head[:]) == "SCEUF"
+}
+
+// The "bios" folder at a drive's root, any case ("" = none).
+bios_folder :: proc(root: string) -> string {
+	fis, err := os.read_all_directory_by_path(root, context.temp_allocator)
+	if err != nil do return ""
+	for fi in fis {
+		if fi.type == .Directory && eq_fold(fi.name, "bios") do return strings.clone(fi.fullpath)
+	}
+	return ""
+}
+
+// Every BIOS file under `dir` (temp-allocated), sorted by console then name.
+bios_find :: proc(dir: string) -> [dynamic]Bios_File {
+	out := make([dynamic]Bios_File, context.temp_allocator)
+	bios_walk(&out, dir, 0)
+	slice.sort_by(out[:], proc(a, b: Bios_File) -> bool {
+		if a.platform != b.platform do return a.platform < b.platform
+		return a.name < b.name
+	})
+	return out
+}
+
+bios_walk :: proc(out: ^[dynamic]Bios_File, dir: string, depth: int) {
+	fis, err := os.read_all_directory_by_path(dir, context.temp_allocator)
+	if err != nil do return
+	for fi in fis {
+		if fi.type == .Directory {
+			if depth < BIOS_MAX_DEPTH do bios_walk(out, fi.fullpath, depth + 1)
+			continue
+		}
+		if fi.type != .Regular || fi.size <= 0 do continue
+		f := Bios_File{src = fi.fullpath, size = fi.size}
+		for k in BIOS_KNOWN {
+			if eq_fold(fi.name, k.name) {
+				f.name, f.platform = k.name, k.platform
+				f.dest = retro_dir("system", k.dest, k.name) if k.dest != "" else retro_dir("system", k.name)
+				break
+			}
+		}
+		if f.platform == .None && bios_is_ps2(fi.fullpath, fi.name, fi.size) {
+			f.name, f.platform = fi.name, .PS2
+			f.dest = retro_dir("system", "pcsx2", "bios", fi.name)
+		}
+		if f.platform == .None && bios_is_ps3(fi.fullpath, fi.name) {
+			// any name (PS3UPDAT493.PUP...): RPCS3 installs system/rpcs3/firmware/PS3UPDAT.PUP on first start
+			f.name, f.platform = "PS3UPDAT.PUP", .PS3
+			f.dest = retro_dir("system", "rpcs3", "firmware", "PS3UPDAT.PUP")
+		}
+		if f.platform == .None do continue
+		// the same file twice (say bios/ and bios/ps1/): keep the first
+		dup := false
+		for o in out do if o.dest == f.dest do dup = true
+		if dup do continue
+		f.dest = strings.clone(f.dest, context.temp_allocator)
+		append(out, f)
+		if f.platform == .PS2 do bios_ps2_companions(out, fis, fi.name)
+	}
+}
+
+// pcsx2 reads a BIOS's NVRAM / MECHACON / ROM1-2 / EROM dumps from beside it, by the same stem.
+PS2_COMPANION_EXTS := [?]string{".nvm", ".mec", ".rom1", ".rom2", ".erom"}
+
+bios_ps2_companions :: proc(out: ^[dynamic]Bios_File, fis: []os.File_Info, bin: string) {
+	stem := filepath.stem(bin)
+	for fi in fis {
+		if fi.type != .Regular || !eq_fold(filepath.stem(fi.name), stem) do continue
+		ext := ascii_lower(filepath.ext(fi.name), context.temp_allocator)
+		if !slice.contains(PS2_COMPANION_EXTS[:], ext) do continue
+		append(out, Bios_File{src = fi.fullpath, name = fi.name, platform = .PS2, size = fi.size,
+			dest = strings.clone(retro_dir("system", "pcsx2", "bios", fi.name), context.temp_allocator)})
+	}
+}
+
+// Drive scan (worker thread): the "Install BIOS" card for a drive whose bios folder holds any.
+bios_game :: proc(root, label: string) -> (Game, bool) {
+	dir := bios_folder(root)
+	if dir == "" do return {}, false
+	if len(bios_find(dir)) == 0 {
+		delete(dir)
+		return {}, false
+	}
+	g: Game
+	g.root = dir
+	g.bios_dir = dir
+	g.title = strings.clone("Install BIOS")
+	g.drive_label = strings.clone(label)
+	g.from_drive = true
+	return g, true
+}
+
+// ---------------------------------------------------------------------------
+// Menu (opened by playing the card)
+
+Bios_Group :: struct {
+	platform: Retro_Platform,
+	files:    int,
+	missing:  int,
+}
+
+Bios_Menu :: struct {
+	open:      bool,
+	t:         f32,
+	sel:       int,
+	scroll:    int, // first row shown
+	root_buf:  [512]u8,
+	root:      string, // the card's Game.root, looked up again like game_menu
+	label_buf: [128]u8,
+	label:     string,
+	files:     [dynamic]Bios_File, // heap: cloned when opened
+	groups:    [dynamic]Bios_Group,
+	note_buf:  [160]u8,
+	note:      string, // last result, shown as the subtitle
+}
+
+bios_menu: Bios_Menu
+
+bios_menu_open :: proc(g: ^Game) {
+	bios_menu.root = fmt.bprint(bios_menu.root_buf[:], g.root)
+	bios_menu.label = fmt.bprint(bios_menu.label_buf[:], g.drive_label)
+	bios_menu.note = ""
+	bios_menu.sel = 0
+	bios_menu.scroll = 0
+	bios_menu_refresh()
+	if len(bios_menu.files) == 0 {
+		set_status("No BIOS files found on %s anymore", g.drive_label)
+		sfx_back()
+		return
+	}
+	bios_menu.open = true
+	sfx_click()
+}
+
+bios_menu_refresh :: proc() {
+	for f in bios_menu.files {
+		delete(f.src)
+		delete(f.dest)
+	}
+	clear(&bios_menu.files)
+	clear(&bios_menu.groups)
+	for f in bios_find(bios_menu.root) {
+		c := f
+		c.src = strings.clone(f.src)
+		c.name = filepath.base(c.src) if f.platform == .PS2 else f.name
+		c.dest = strings.clone(f.dest)
+		// big files (PS3 firmware) only match by size here; copies are verified byte for byte
+		c.installed = files_same(f.src, f.dest, quick = true)
+		append(&bios_menu.files, c)
+		if n := len(bios_menu.groups); n == 0 || bios_menu.groups[n - 1].platform != c.platform {
+			append(&bios_menu.groups, Bios_Group{platform = c.platform})
+		}
+		grp := &bios_menu.groups[len(bios_menu.groups) - 1]
+		grp.files += 1
+		if !c.installed do grp.missing += 1
+	}
+}
+
+// Rows: [Install All], one per console, Close
+bios_menu_has_all :: proc() -> bool {
+	return len(bios_menu.groups) > 1
+}
+
+bios_menu_rows :: proc() -> int {
+	return (bios_menu_has_all() ? 1 : 0) + len(bios_menu.groups) + 1
+}
+
+Bios_Row_Kind :: enum {
+	All,
+	Group,
+	Close,
+}
+
+bios_menu_row :: proc(row: int) -> (Bios_Row_Kind, int) {
+	i := row
+	if bios_menu_has_all() {
+		if i == 0 do return .All, -1
+		i -= 1
+	}
+	if i < len(bios_menu.groups) do return .Group, i
+	return .Close, -1
+}
+
+bios_menu_sub :: proc() -> string {
+	if bios_job_running() {
+		text, _ := bios_job_progress()
+		return text
+	}
+	if bios_menu.note != "" do return bios_menu.note
+	return fmt.tprintf("Your own dumps from %s  ·  copied into APP\\libretro\\system", bios_menu.label)
+}
+
+// Install job: copies run on a worker thread (the PS3 firmware is ~200 MB), each file
+// written as <dest>.part, verified, then renamed. The menu polls it every frame.
+Bios_Copy :: struct {
+	src, dest: string,
+	failed:    bool, // set by the worker, logged on the main thread
+}
+
+Bios_Job :: struct {
+	thread:   ^thread.Thread,
+	platform: Retro_Platform,
+	copies:   [dynamic]Bios_Copy,
+	total:    i64,
+	copied:   i64,  // atomic
+	current:  int,  // atomic: index of the file being copied
+	cancel:   bool, // atomic
+	finished: bool, // atomic
+	done:     int,
+	failed:   int,
+}
+
+bios_job: Bios_Job
+
+bios_job_running :: proc() -> bool {
+	return bios_job.thread != nil
+}
+
+// Copies every missing file of `platform` (.None = every console).
+bios_install :: proc(platform: Retro_Platform) {
+	if bios_job_running() do return
+	bios_job = {platform = platform}
+	for f in bios_menu.files {
+		if (platform != .None && f.platform != platform) || f.installed do continue
+		append(&bios_job.copies, Bios_Copy{src = strings.clone(f.src), dest = strings.clone(f.dest)})
+		bios_job.total += f.size
+	}
+	if len(bios_job.copies) == 0 {
+		delete(bios_job.copies)
+		bios_install_report(platform, 0, 0)
+		return
+	}
+	sfx_click()
+	bios_job.thread = thread.create_and_start(bios_job_run)
+}
+
+bios_job_run :: proc() {
+	buf := make([]byte, 1024 * 1024)
+	defer delete(buf)
+	for &c, i in bios_job.copies {
+		if sync.atomic_load(&bios_job.cancel) do break
+		sync.atomic_store(&bios_job.current, i)
+		os.make_directory_all(filepath.dir(c.dest))
+		if copy_file_part(c.src, c.dest, buf, &bios_job.cancel, &bios_job.copied, verify = true) == "" {
+			bios_job.done += 1
+		} else {
+			bios_job.failed += 1
+			c.failed = !sync.atomic_load(&bios_job.cancel)
+		}
+		free_all(context.temp_allocator)
+	}
+	sync.atomic_store(&bios_job.finished, true)
+}
+
+// Main thread, every frame: finishes a completed job.
+bios_job_poll :: proc() {
+	if !bios_job_running() || !sync.atomic_load(&bios_job.finished) do return
+	thread_end(&bios_job.thread)
+	cancelled := sync.atomic_load(&bios_job.cancel)
+	platform, done, failed := bios_job.platform, bios_job.done, bios_job.failed
+	for c in bios_job.copies {
+		if c.failed do plugin_logf("BIOS: couldn't copy %s to %s", c.src, c.dest)
+		delete(c.src)
+		delete(c.dest)
+	}
+	delete(bios_job.copies)
+	bios_job = {}
+	if cancelled {
+		bios_menu.note = fmt.bprintf(bios_menu.note_buf[:], "BIOS install stopped")
+		set_status("%s", bios_menu.note)
+	} else {
+		bios_install_report(platform, done, failed)
+	}
+	if bios_menu.open || bios_menu_card_present() do bios_menu_refresh()
+}
+
+// The progress line shown as the menu subtitle while copying.
+bios_job_progress :: proc() -> (text: string, frac: f32) {
+	i := clamp(sync.atomic_load(&bios_job.current), 0, len(bios_job.copies) - 1)
+	frac = f32(f64(sync.atomic_load(&bios_job.copied)) / f64(max(bios_job.total, 1)))
+	return fmt.tprintf("Copying %s  ·  %d%%  (%d/%d)", filepath.base(bios_job.copies[i].dest), int(frac * 100), i + 1, len(bios_job.copies)), frac
+}
+
+bios_install_report :: proc(platform: Retro_Platform, done, failed: int) {
+	what := platform == .None ? "BIOS" : fmt.tprintf("%s BIOS", RETRO_PLATFORM_NAME[platform])
+	switch {
+	case failed > 0:
+		bios_menu.note = fmt.bprintf(bios_menu.note_buf[:], "Couldn't copy %d %s file(s)  ·  is APP writable?", failed, what)
+		sfx_back()
+	case done == 0:
+		bios_menu.note = fmt.bprintf(bios_menu.note_buf[:], "%s already installed", what)
+		sfx_click()
+	case:
+		bios_menu.note = fmt.bprintf(bios_menu.note_buf[:], "Installed %d %s file%s", done, what, done == 1 ? "" : "s")
+		sfx_click()
+	}
+	set_status("%s", bios_menu.note)
+}
+
+// Stops a running copy (drive pulled, Saber quitting) and waits for the worker.
+bios_job_cancel :: proc() {
+	if !bios_job_running() do return
+	sync.atomic_store(&bios_job.cancel, true)
+	for !sync.atomic_load(&bios_job.finished) do sleep_ms(5)
+	bios_job_poll()
+}
+
+bios_menu_choose :: proc(row: int) {
+	if bios_job_running() {
+		kind, _ := bios_menu_row(row)
+		if kind == .Close do bios_menu_close()
+		return
+	}
+	switch kind, gi := bios_menu_row(row); kind {
+	case .All: bios_install(.None)
+	case .Group: bios_install(bios_menu.groups[gi].platform)
+	case .Close: bios_menu_close()
+	}
+}
+
+bios_menu_close :: proc() {
+	bios_menu.open = false
+	sfx_back()
+}
+
+bios_menu_card_present :: proc() -> bool {
+	for g in app.drive_games do if g.bios_dir != "" && g.root == bios_menu.root do return true
+	return false
+}
+
+bios_menu_input :: proc() {
+	if !bios_menu_card_present() {
+		bios_job_cancel()
+		bios_menu.open = false // the drive was pulled
+		return
+	}
+	bios_menu.sel = clamp(bios_menu.sel, 0, bios_menu_rows() - 1)
+	nav_list(&bios_menu.sel, bios_menu_rows())
+	if input.cancel || input.action || input.power {
+		bios_menu_close()
+		return
+	}
+	if input.confirm do bios_menu_choose(bios_menu.sel)
+}
+
+draw_bios_menu :: proc(w, h: f32) {
+	if !modal_fade(&bios_menu.t, bios_menu.open) do return
+	if bios_menu.open && !bios_menu_card_present() do bios_menu.open = false
+	t := bios_menu.t
+	interactive := bios_menu.open
+
+	ROW_H :: 64
+	GAP :: 8
+	HEAD :: 112
+	rows := bios_menu_rows()
+	ph := max(min(h - 48, HEAD + f32(rows) * (ROW_H + GAP) + 24), min(h - 48, 420))
+	r := modal_panel({0, 0, w, h}, min(f32(940), w - 48), ph, t)
+	if t < 0.5 do return
+
+	// header: chip badge, title, source, overall tally
+	total, missing := 0, 0
+	for grp in bios_menu.groups {
+		total += grp.files
+		missing += grp.missing
+	}
+	draw_bios_tile(BIOS_STYLE[.None], {r.x + 26, r.y + 24, 60, 60})
+	draw_t_fit("Install BIOS", r.x + 102, r.y + 26, r.width - 360, 28, COL_TEXT, true)
+	draw_t_fit(bios_menu_sub(), r.x + 102, r.y + 64, r.width - 360, 15, bios_menu.note != "" || bios_job_running() ? COL_ACCENT : COL_MUTED, true)
+	{
+		right := r.x + r.width - 30
+		label := missing == 0 ? "All installed" : fmt.tprintf("%d of %d installed", total - missing, total)
+		lw := measure_t(label, 17)
+		draw_t_right(label, right, r.y + 42, 17, missing == 0 ? BIOS_OK : COL_MUTED)
+		if bios_job_running() {
+			_, frac := bios_job_progress()
+			draw_bios_progress({right - 180, r.y + 70, 180, 5}, frac)
+		} else if missing == 0 {
+			draw_bios_check(right - lw - 18, r.y + 52, 11)
+		} else {
+			draw_bios_progress({right - 180, r.y + 70, 180, 5}, f32(total - missing) / f32(max(total, 1)))
+		}
+	}
+	rl.DrawRectangle(i32(r.x + 24), i32(r.y + HEAD - 14), i32(r.width - 48), 1, COL_FAINT)
+
+	// list (left) + details of the focused row (right, when there's room)
+	wide := r.width >= 720
+	list := rl.Rectangle{r.x + 24, r.y + HEAD, wide ? r.width * 0.5 - 24 : r.width - 48, r.height - HEAD - 22}
+	visible := max(1, int((list.height + GAP) / (ROW_H + GAP)))
+	bios_menu.sel = clamp(bios_menu.sel, 0, rows - 1)
+	scroll_follow(&bios_menu.scroll, bios_menu.sel, visible, rows)
+
+	clicked := -1
+	for i in bios_menu.scroll ..< min(rows, bios_menu.scroll + visible) {
+		br := rl.Rectangle{list.x, list.y + f32(i - bios_menu.scroll) * (ROW_H + GAP), list.width - (rows > visible ? 12 : 0), ROW_H}
+		if interactive && list_row_mouse("bios", i, br, &bios_menu.sel) do clicked = i
+		draw_bios_row(i, br, i == bios_menu.sel)
+	}
+	draw_scrollbar({list.x + list.width - 5, list.y, 5, f32(visible) * (ROW_H + GAP) - GAP}, f32(bios_menu.scroll), visible, rows, with_alpha(COL_ACCENT, 200))
+	if wide {
+		d := rl.Rectangle{list.x + list.width + 16, list.y, r.x + r.width - 24 - (list.x + list.width + 16), list.height}
+		draw_bios_details(d)
+	}
+	if clicked >= 0 do bios_menu_choose(clicked)
+}
+
+// ---------------------------------------------------------------------------
+// Menu pieces
+
+BIOS_OK :: rl.Color{72, 196, 120, 255}
+
+Bios_Icon :: enum {
+	Chip,
+	Disc,
+	Handheld,      // upright, screen over the buttons
+	Wide_Handheld, // landscape, buttons either side of the screen
+	Dual_Screen,
+	Cartridge,
+}
+
+Bios_Style :: struct {
+	icon:  Bios_Icon,
+	color: rl.Color,
+	tag:   string,
+}
+
+// Saber's own simple device drawings in a colour per console, not the consoles' logos:
+// nothing here copies a trademark, so it ships with Saber.
+BIOS_STYLE := [Retro_Platform]Bios_Style {
+	.None  = {.Chip, {90, 180, 255, 255}, ""},
+	.PS1   = {.Disc, {156, 168, 194, 255}, "PS1"},
+	.PS2   = {.Disc, {72, 112, 224, 255}, "PS2"},
+	.PSP   = {.Wide_Handheld, {136, 146, 170, 255}, "PSP"},
+	.DC    = {.Disc, {242, 136, 52, 255}, "DC"},
+	.GB    = {.Handheld, {150, 178, 72, 255}, "GB"},
+	.GBC   = {.Handheld, {170, 96, 216, 255}, "GBC"},
+	.GBA   = {.Wide_Handheld, {104, 96, 216, 255}, "GBA"},
+	.NES   = {.Cartridge, {216, 68, 62, 255}, "NES"},
+	.SNES  = {.Cartridge, {152, 132, 216, 255}, "SNES"},
+	.N64   = {.Cartridge, {52, 170, 102, 255}, "N64"},
+	.MD    = {.Cartridge, {228, 82, 72, 255}, "MD"},
+	.SMS   = {.Cartridge, {72, 132, 228, 255}, "SMS"},
+	.GG    = {.Wide_Handheld, {82, 178, 228, 255}, "GG"},
+	.NDS   = {.Dual_Screen, {178, 188, 206, 255}, "NDS"},
+	.PCE   = {.Cartridge, {238, 152, 62, 255}, "PCE"},
+	.A2600 = {.Cartridge, {208, 148, 78, 255}, "2600"},
+	.GC    = {.Disc, {122, 100, 202, 255}, "GC"},
+	.WII   = {.Disc, {188, 208, 228, 255}, "Wii"},
+	.PS3   = {.Disc, {150, 150, 160, 255}, "PS3"},
+	.N3DS  = {.Dual_Screen, {222, 70, 70, 255}, "3DS"},
+}
+
+// A rounded tile tinted with the console's colour, its device drawn inside.
+draw_bios_tile :: proc(st: Bios_Style, r: rl.Rectangle) {
+	rl.DrawRectangleRounded(r, 0.32, 8, with_alpha(st.color, 46))
+	rl.DrawRectangleRoundedLinesEx(r, 0.32, 8, 1.5, with_alpha(st.color, 120))
+	pad := r.width * 0.14
+	draw_bios_icon(st, {r.x + pad, r.y + pad, r.width - pad * 2, r.height - pad * 2})
+}
+
+draw_bios_icon :: proc(st: Bios_Style, r: rl.Rectangle) {
+	col := st.color
+	ink := rl.Color{18, 22, 34, 235}
+	cx, cy := r.x + r.width * 0.5, r.y + r.height * 0.5
+	s := min(r.width, r.height)
+	dpad :: proc(x, y, size: f32, c: rl.Color) {
+		t := size * 0.36
+		rl.DrawRectangleRec({x - size * 0.5, y - t * 0.5, size, t}, c)
+		rl.DrawRectangleRec({x - t * 0.5, y - size * 0.5, t, size}, c)
+	}
+	switch st.icon {
+	case .Chip:
+		body := rl.Rectangle{cx - s * 0.3, cy - s * 0.3, s * 0.6, s * 0.6}
+		for i in 0 ..< 4 {
+			o := body.x + body.width * (0.2 + f32(i) * 0.2) - s * 0.035
+			p := body.y + body.height * (0.2 + f32(i) * 0.2) - s * 0.035
+			rl.DrawRectangleRec({o, body.y - s * 0.14, s * 0.07, s * 0.14}, {226, 184, 92, 255})
+			rl.DrawRectangleRec({o, body.y + body.height, s * 0.07, s * 0.14}, {226, 184, 92, 255})
+			rl.DrawRectangleRec({body.x - s * 0.14, p, s * 0.14, s * 0.07}, {226, 184, 92, 255})
+			rl.DrawRectangleRec({body.x + body.width, p, s * 0.14, s * 0.07}, {226, 184, 92, 255})
+		}
+		rl.DrawRectangleRounded(body, 0.18, 6, {40, 46, 60, 255})
+		die := rl.Rectangle{body.x + body.width * 0.25, body.y + body.height * 0.25, body.width * 0.5, body.height * 0.5}
+		rl.DrawRectangleRoundedLinesEx(die, 0.2, 6, max(1, s * 0.03), col)
+	case .Disc:
+		rad := s * 0.46
+		rl.DrawCircleV({cx, cy}, rad, col)
+		rl.DrawCircleSector({cx, cy}, rad * 0.96, 200, 250, 12, {255, 255, 255, 90})
+		rl.DrawCircleSector({cx, cy}, rad * 0.96, 20, 60, 12, {255, 255, 255, 50})
+		rl.DrawRing({cx, cy}, rad * 0.3, rad * 0.38, 0, 360, 32, {0, 0, 0, 60})
+		rl.DrawCircleV({cx, cy}, rad * 0.17, ink)
+	case .Handheld:
+		b := rl.Rectangle{cx - s * 0.3, cy - s * 0.46, s * 0.6, s * 0.92}
+		rl.DrawRectangleRounded(b, 0.22, 6, col)
+		rl.DrawRectangleRounded({b.x + b.width * 0.13, b.y + b.height * 0.09, b.width * 0.74, b.height * 0.4}, 0.14, 4, ink)
+		dpad(b.x + b.width * 0.3, b.y + b.height * 0.7, b.width * 0.26, ink)
+		rl.DrawCircleV({b.x + b.width * 0.66, b.y + b.height * 0.73}, b.width * 0.075, ink)
+		rl.DrawCircleV({b.x + b.width * 0.8, b.y + b.height * 0.66}, b.width * 0.075, ink)
+	case .Wide_Handheld:
+		b := rl.Rectangle{cx - s * 0.5, cy - s * 0.27, s, s * 0.54}
+		rl.DrawRectangleRounded(b, 0.5, 8, col)
+		rl.DrawRectangleRounded({b.x + b.width * 0.29, b.y + b.height * 0.16, b.width * 0.42, b.height * 0.68}, 0.12, 4, ink)
+		dpad(b.x + b.width * 0.15, b.y + b.height * 0.5, b.height * 0.36, ink)
+		rl.DrawCircleV({b.x + b.width * 0.82, b.y + b.height * 0.6}, b.height * 0.08, ink)
+		rl.DrawCircleV({b.x + b.width * 0.9, b.y + b.height * 0.42}, b.height * 0.08, ink)
+	case .Dual_Screen:
+		top := rl.Rectangle{cx - s * 0.36, cy - s * 0.47, s * 0.72, s * 0.44}
+		bot := rl.Rectangle{top.x, cy + s * 0.03, top.width, top.height}
+		for b in ([2]rl.Rectangle{top, bot}) {
+			rl.DrawRectangleRounded(b, 0.2, 6, col)
+			rl.DrawRectangleRounded({b.x + b.width * 0.2, b.y + b.height * 0.15, b.width * 0.6, b.height * 0.7}, 0.1, 4, ink)
+		}
+		rl.DrawRectangleRec({top.x + top.width * 0.1, cy - s * 0.03, top.width * 0.8, s * 0.06}, with_alpha(col, 160))
+	case .Cartridge:
+		b := rl.Rectangle{cx - s * 0.36, cy - s * 0.46, s * 0.72, s * 0.92}
+		rl.DrawRectangleRounded(b, 0.12, 4, col)
+		rl.DrawRectangleRec({b.x + b.width * 0.3, b.y, b.width * 0.4, b.height * 0.06}, {0, 0, 0, 70}) // grip
+		lab := rl.Rectangle{b.x + b.width * 0.12, b.y + b.height * 0.14, b.width * 0.76, b.height * 0.5}
+		rl.DrawRectangleRounded(lab, 0.12, 4, {245, 245, 250, 230})
+		if st.tag != "" {
+			size := min(lab.height * 0.5, lab.width / max(f32(len(st.tag)), 1) * 1.5)
+			draw_t_center(st.tag, lab.x + lab.width * 0.5, lab.y + (lab.height - size) * 0.5, size, ink)
+		}
+		for k in 0 ..< 3 {
+			y := b.y + b.height * (0.74 + f32(k) * 0.07)
+			rl.DrawRectangleRec({b.x + b.width * 0.18, y, b.width * 0.64, max(1, s * 0.025)}, {0, 0, 0, 70})
+		}
+	}
+}
+
+draw_bios_check :: proc(cx, cy, rad: f32) {
+	rl.DrawCircleV({cx, cy}, rad, BIOS_OK)
+	lw := max(2, rad * 0.24)
+	a := rl.Vector2{cx - rad * 0.46, cy + rad * 0.02}
+	b := rl.Vector2{cx - rad * 0.12, cy + rad * 0.36}
+	c := rl.Vector2{cx + rad * 0.48, cy - rad * 0.34}
+	rl.DrawLineEx(a, b, lw, rl.WHITE)
+	rl.DrawLineEx(b, c, lw, rl.WHITE)
+	rl.DrawCircleV(b, lw * 0.5, rl.WHITE)
+}
+
+// Not there yet: a downward arrow into a tray, in the accent colour.
+draw_bios_pending :: proc(cx, cy, rad: f32, col: rl.Color) {
+	rl.DrawRing({cx, cy}, rad - max(1.5, rad * 0.14), rad, 0, 360, 32, col)
+	lw := max(1.5, rad * 0.18)
+	rl.DrawLineEx({cx, cy - rad * 0.5}, {cx, cy + rad * 0.3}, lw, col)
+	rl.DrawLineEx({cx - rad * 0.36, cy}, {cx, cy + rad * 0.38}, lw, col)
+	rl.DrawLineEx({cx + rad * 0.36, cy}, {cx, cy + rad * 0.38}, lw, col)
+}
+
+draw_bios_progress :: proc(r: rl.Rectangle, frac: f32) {
+	draw_progress_bar(r, clamp(frac, 0, 1), frac >= 1 ? BIOS_OK : COL_ACCENT, segs = 4)
+}
+
+// Right-aligned state: a green check once everything's in, else how much is new.
+draw_bios_state :: proc(right, cy: f32, files, missing: int, hot: bool) {
+	if missing == 0 {
+		draw_t_right("Installed", right - 30, cy - 9, 16, BIOS_OK)
+		draw_bios_check(right - 12, cy, 11)
+		return
+	}
+	label := missing == files ? (hot ? "Install" : fmt.tprintf("%d new", missing)) : fmt.tprintf("%d new", missing)
+	col := hot ? COL_ACCENT : COL_MUTED
+	draw_t_right(label, right - 30, cy - 9, 16, col)
+	draw_bios_pending(right - 12, cy, 11, col)
+}
+
+draw_bios_row :: proc(row: int, br: rl.Rectangle, hot: bool) {
+	kind, gi := bios_menu_row(row)
+	if hot {
+		draw_glass(br, 18, mix_color(COL_PANEL_HI, COL_ACCENT, 0.25), 0.85, COL_ACCENT, 0.7, refract = 2)
+	} else {
+		draw_glass(br, 18, COL_PANEL_SOLID, 0.72, refract = 2)
+	}
+	cy := br.y + br.height * 0.5
+	tile := rl.Rectangle{br.x + 10, br.y + 8, br.height - 16, br.height - 16}
+	tx := tile.x + tile.width + 14
+	right := br.x + br.width - 16
+	switch kind {
+	case .Close: draw_t_center("Close", br.x + br.width * 0.5, cy - 10, 20, hot ? COL_TEXT : COL_MUTED)
+	case .All:
+		files, missing := 0, 0
+		for grp in bios_menu.groups {
+			files += grp.files
+			missing += grp.missing
+		}
+		draw_bios_tile(BIOS_STYLE[.None], tile)
+		draw_t_fit("Install everything", tx, br.y + 12, right - tx - 120, 19, COL_TEXT, hot)
+		draw_t(fmt.tprintf("%d consoles  ·  %d files", len(bios_menu.groups), files), tx, br.y + 36, 14, COL_MUTED)
+		draw_bios_state(right, cy, files, missing, hot)
+	case .Group:
+		grp := bios_menu.groups[gi]
+		draw_bios_tile(BIOS_STYLE[grp.platform], tile)
+		draw_t_fit(RETRO_PLATFORM_NAME[grp.platform], tx, br.y + 12, right - tx - 120, 19, COL_TEXT, hot)
+		draw_t(grp.files == 1 ? "1 file" : fmt.tprintf("%d files", grp.files), tx, br.y + 36, 14, COL_MUTED)
+		draw_bios_state(right, cy, grp.files, grp.missing, hot)
+	}
+}
+
+// "APP\libretro\system\..." for a destination path.
+bios_dest_label :: proc(dest: string) -> string {
+	dir, _ := filepath.split(dest) // no allocation: this runs every frame
+	dir = strings.trim_right(dir, "\\/")
+	if i := strings.index(dir, "libretro"); i >= 0 do return fmt.tprintf("APP\\%s", dir[i:])
+	return dir
+}
+
+draw_bios_details :: proc(d: rl.Rectangle) {
+	draw_glass(d, 18, COL_PANEL_SOLID, 0.6, refract = 2)
+	kind, gi := bios_menu_row(bios_menu.sel)
+	x, y := d.x + 20, d.y + 18
+	inner := d.width - 40
+	bottom := d.y + d.height - 16
+	LINE :: 30
+	switch kind {
+	case .Close:
+		draw_bios_tile(BIOS_STYLE[.None], {x, y, 64, 64})
+		draw_t("Bring your own firmware", x + 80, y + 10, 20, COL_TEXT)
+		draw_t_fit("Saber ships no BIOS files", x + 80, y + 38, inner - 80, 14, COL_MUTED, false)
+		lines := [?]string {
+			"These are dumps from your own consoles,",
+			"matched by file name on the drive.",
+			"Nothing is copied until you pick a row.",
+		}
+		for l, i in lines do draw_t_fit(l, x, y + 96 + f32(i) * 24, inner, 15, COL_MUTED, false)
+	case .All:
+		draw_t("Everything on this drive", x, y, 20, COL_TEXT)
+		y += 40
+		for grp, i in bios_menu.groups {
+			if y + LINE + 4 > bottom {
+				draw_t(fmt.tprintf("+ %d more", len(bios_menu.groups) - i), x, y + 4, 14, COL_MUTED)
+				break
+			}
+			draw_bios_tile(BIOS_STYLE[grp.platform], {x, y, 30, 30})
+			draw_t_fit(RETRO_PLATFORM_NAME[grp.platform], x + 42, y + 6, inner - 150, 16, COL_TEXT, false)
+			done := grp.files - grp.missing
+			draw_t_right(fmt.tprintf("%d/%d", done, grp.files), x + inner - 28, y + 7, 15, grp.missing == 0 ? BIOS_OK : COL_MUTED)
+			if grp.missing == 0 do draw_bios_check(x + inner - 10, y + 15, 9)
+			else do draw_bios_pending(x + inner - 10, y + 15, 9, COL_MUTED)
+			y += LINE + 6
+		}
+	case .Group:
+		grp := bios_menu.groups[gi]
+		st := BIOS_STYLE[grp.platform]
+		draw_bios_tile(st, {x, y, 64, 64})
+		draw_t_fit(RETRO_PLATFORM_NAME[grp.platform], x + 80, y + 6, inner - 80, 22, COL_TEXT, true)
+		dest := ""
+		for f in bios_menu.files do if f.platform == grp.platform {
+			dest = bios_dest_label(f.dest)
+			break
+		}
+		draw_t_fit(dest, x + 80, y + 38, inner - 80, 14, COL_MUTED, true)
+		draw_bios_progress({x, y + 80, inner, 5}, f32(grp.files - grp.missing) / f32(max(grp.files, 1)))
+		y += 100
+		shown := 0
+		for f in bios_menu.files {
+			if f.platform != grp.platform do continue
+			if y + LINE > bottom {
+				draw_t(fmt.tprintf("+ %d more", grp.files - shown), x, y + 4, 14, COL_MUTED)
+				break
+			}
+			if f.installed do draw_bios_check(x + 9, y + 11, 9)
+			else do draw_bios_pending(x + 9, y + 11, 9, COL_MUTED)
+			sz := fmt_bytes(f.size)
+			draw_t_fit(f.name, x + 28, y + 2, inner - 28 - measure_t(sz, 14) - 12, 16, f.installed ? COL_TEXT : COL_MUTED, false)
+			draw_t_right(sz, x + inner, y + 3, 14, COL_MUTED)
+			y += LINE
+			shown += 1
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Box art: a made-up "system software" case, drawn once into a texture
+
+BIOS_ART_W :: 600
+BIOS_ART_H :: 840
+
+bios_art: rl.Texture2D
+bios_art_ok: bool
+
+// Main thread, outside BeginDrawing (render textures can't nest inside the frame's own).
+bios_art_ensure :: proc() {
+	if bios_art_ok do return
+	W, H :: f32(BIOS_ART_W), f32(BIOS_ART_H)
+	rt := rl.LoadRenderTexture(BIOS_ART_W, BIOS_ART_H)
+	if rt.id == 0 do return
+	defer rl.UnloadRenderTexture(rt)
+
+	ink := rl.Color{232, 238, 250, 255}
+	dim := rl.Color{150, 164, 196, 255}
+	gold := rl.Color{226, 184, 92, 255}
+	glow := rl.Color{90, 180, 255, 255}
+
+	rl.BeginTextureMode(rt)
+	rl.ClearBackground({8, 12, 26, 255})
+	rl.DrawRectangleGradientV(0, 0, BIOS_ART_W, BIOS_ART_H, {20, 34, 72, 255}, {6, 8, 18, 255})
+
+	// circuit traces fanning out from the chip
+	cx, cy: f32 = W * 0.5, 400
+	traces := [?][4]f32{
+		{-1, -1, 0.9, 0.3}, {1, -1, 0.7, 0.5}, {-1, 1, 0.6, 0.8}, {1, 1, 0.85, 0.2},
+		{-1, 0, 0.95, 0.6}, {1, 0, 0.9, 0.4}, {0, -1, 0.5, 0.7}, {0, 1, 0.6, 0.3},
+	}
+	for t, i in traces {
+		for k in 0 ..< 3 {
+			off := (f32(k) - 1) * 26
+			sx := cx + t[0] * 150 + (t[0] == 0 ? off : 0)
+			sy := cy + t[1] * 150 + (t[1] == 0 ? off : 0)
+			// out, then bend at 45° toward the edge
+			mx := sx + t[0] * 60 * t[2] + (t[0] == 0 ? off * 0.5 : 0)
+			my := sy + t[1] * 60 * t[2] + (t[1] == 0 ? off * 0.5 : 0)
+			ex := mx + (t[0] != 0 ? t[0] : (i % 2 == 0 ? -1 : 1)) * 220 * t[3]
+			ey := my + (t[1] != 0 ? t[1] : (k % 2 == 0 ? -1 : 1)) * 220 * t[3]
+			ey = clamp(ey, 130, 560)
+			my = clamp(my, 130, 560)
+			col := with_alpha(glow, 60)
+			rl.DrawLineEx({sx, sy}, {mx, my}, 3, col)
+			rl.DrawLineEx({mx, my}, {ex, ey}, 3, col)
+			rl.DrawCircleV({ex, ey}, 6, with_alpha(glow, 90))
+			rl.DrawCircleV({ex, ey}, 2.5, with_alpha(ink, 200))
+		}
+	}
+
+	// glow behind the chip
+	for r := f32(260); r > 120; r -= 14 do rl.DrawCircleV({cx, cy}, r, with_alpha(glow, 7))
+
+	// the chip: gold pins on four sides, a dark package and a polished die
+	chip := rl.Rectangle{cx - 130, cy - 130, 260, 260}
+	for i in 0 ..< 9 {
+		px := chip.x + 26 + f32(i) * 26
+		py := chip.y + 26 + f32(i) * 26
+		rl.DrawRectangleRounded({px - 6, chip.y - 22, 12, 26}, 0.4, 4, gold)
+		rl.DrawRectangleRounded({px - 6, chip.y + chip.height - 4, 12, 26}, 0.4, 4, gold)
+		rl.DrawRectangleRounded({chip.x - 22, py - 6, 26, 12}, 0.4, 4, gold)
+		rl.DrawRectangleRounded({chip.x + chip.width - 4, py - 6, 26, 12}, 0.4, 4, gold)
+	}
+	rl.DrawRectangleRounded({chip.x, chip.y + 8, chip.width, chip.height}, 0.08, 8, {0, 0, 0, 120})
+	rl.DrawRectangleRounded(chip, 0.08, 8, {34, 38, 48, 255})
+	rl.DrawRectangleRoundedLinesEx(chip, 0.08, 8, 2, {80, 88, 108, 255})
+	rl.DrawCircleV({chip.x + 26, chip.y + 26}, 8, {22, 24, 32, 255}) // pin-1 dot
+	die := rl.Rectangle{chip.x + 50, chip.y + 50, chip.width - 100, chip.height - 100}
+	rl.DrawRectangleGradientV(i32(die.x), i32(die.y), i32(die.width), i32(die.height), {58, 66, 86, 255}, {30, 34, 46, 255})
+	rl.DrawRectangleLinesEx(die, 2, with_alpha(glow, 140))
+	draw_t_center("SB-1000", cx, cy - 22, 34, ink)
+	draw_t_center("FIRMWARE", cx, cy + 22, 18, dim)
+
+	// top banner, like a console case's system strip
+	rl.DrawRectangle(0, 0, BIOS_ART_W, 96, {4, 6, 14, 235})
+	rl.DrawRectangle(0, 96, BIOS_ART_W, 5, glow)
+	draw_t("SABER", 34, 26, 40, ink)
+	draw_t_right("SYSTEM SOFTWARE", W - 34, 38, 22, dim)
+
+	// title block
+	draw_t_center("BIOS", cx, 600, 84, ink)
+	draw_t_center("INSTALLER", cx, 688, 40, gold)
+	rl.DrawRectangle(i32(cx - 120), 744, 240, 3, with_alpha(glow, 160))
+	draw_t_center("Bring your own firmware", cx, 764, 22, dim)
+
+	// spine edge highlight
+	rl.DrawRectangleGradientH(0, 0, 18, BIOS_ART_H, {255, 255, 255, 30}, {255, 255, 255, 0})
+	rl.EndTextureMode()
+
+	img := rl.LoadImageFromTexture(rt.texture)
+	rl.ImageFlipVertical(&img) // render textures come out upside down
+	bios_art, bios_art_ok = texture_from_image(img)
+	rl.UnloadImage(img)
+}
+
+bios_art_unload :: proc() {
+	if bios_art_ok do rl.UnloadTexture(bios_art)
+	bios_art_ok = false
+}

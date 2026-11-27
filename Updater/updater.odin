@@ -18,6 +18,7 @@ import "core:path/filepath"
 import "core:strconv"
 import "core:strings"
 import win "core:sys/windows"
+import mz "../src/minizip"
 
 DEFAULT_REPO :: "StudioSyndiCatCaius/SaberLauncher" // override with repo= in SaberUpdater.ini
 RELEASE_TAG :: "latest" // override with tag= in SaberUpdater.ini
@@ -169,7 +170,7 @@ run :: proc() -> bool {
 
 	// Extract to *.new first; nothing is replaced unless every exe unpacks cleanly.
 	updatable := UPDATABLE
-	files, zerr := zip_extract(zip_data, updatable[:])
+	files, zerr := mz.extract(zip_data, updatable[:])
 	if zerr != "" {
 		fmt.eprintln("Bad zip:", zerr)
 		return false

@@ -7,10 +7,13 @@
 			"path": "../../../../Github/SaberLauncherPreconfigs"
 		},
 		{
-			"path": "../SaberOS"
+			"path": "../../../../Github/SaberLauncherPlugins"
 		},
 		{
-			"path": "../../../../Github/SaberLauncherPlugins"
+			"path": "../SaberCustomRecomps"
+		},
+		{
+			"path": "../../../../Github/_LibretroCores"
 		}
 	],
 	"settings": {

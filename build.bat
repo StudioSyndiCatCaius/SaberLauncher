@@ -23,7 +23,7 @@ if (Test-Path -LiteralPath $estPath) {
 
 $psi = New-Object System.Diagnostics.ProcessStartInfo
 $psi.FileName = 'odin'
-$psi.Arguments = 'build src -out:APP\Saber.exe -subsystem:windows -o:speed -vet-unused-imports -resource:res/saber.rc'
+$psi.Arguments = 'build src/saber -out:APP\Saber.exe -subsystem:windows -o:speed -vet-unused-imports -resource:res/saber.rc'
 $psi.WorkingDirectory = (Get-Location).Path
 $psi.UseShellExecute = $false
 $psi.RedirectStandardOutput = $true

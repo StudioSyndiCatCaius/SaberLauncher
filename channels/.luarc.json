@@ -1,0 +1,8 @@
+{
+	"diagnostics.globals": [
+		"CHANNEL_DIR", "SAVE_DIR", "SABER_DIR", "PLUGIN_DIR", "saber", "CHANNEL",
+		"Draw_Rect", "Draw_Outline", "Draw_Circle", "Draw_Line", "Draw_Gradient", "Draw_Text", "Draw_Text_Fit",
+		"Draw_Image", "Draw_Shader", "Draw_Panel", "Text_Width", "Text_Wrap", "Input", "Mouse", "Time",
+		"Play_Sfx", "Channel_Close", "Set_Hints", "List_Dir", "Rescan_Library", "Screen_Size"
+	]
+}
