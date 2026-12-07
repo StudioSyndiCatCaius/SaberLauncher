@@ -36,6 +36,7 @@ Install_Kind :: enum {
 	Dc,     // burned Dreamcast CD-R -> tracks
 	Folder, // a _Saber game folder
 	Rom,    // a ROM file or disc image
+	Device, // Install to Device: a library game -> a _Saber game folder in a drive's root
 }
 
 Install_Job :: struct {
@@ -45,14 +46,17 @@ Install_Job :: struct {
 	cancel:      bool, // atomic
 	ejected:     bool, // the disc left the drive mid-install
 	kind:        Install_Kind,
-	letter:      u8, // discs
+	letter:      u8, // discs; .Device: the target drive
 	platform:    Retro_Platform,
 	game_root:   string, // Game.root of the card being installed
 	title:       string,
 	serial:      string,
 	mod_name:    string,
 	src:         string, // Folder: the game folder; Rom: the file
-	box:         string, // discs: art copied into _Saber
+	box:         string, // discs / .Device: art copied into _Saber
+	src_folder:  bool,   // .Device: src is a _Saber game folder (else a loose ROM)
+	strip_art:   bool,   // .Device: the copy goes without box art
+	fat:         bool,   // .Device: FAT32 target, no file over 4 GB
 	dest:        string, // Disc / Dc / Folder: the game folder; Rom: the platform folder
 	buf:         []u8,   // worker's copy buffer
 	done_bytes:  i64,    // atomic
@@ -103,6 +107,7 @@ install_dest :: proc(g: ^Game, kind: Install_Kind) -> string {
 		if base == "" || base == "." || strings.has_suffix(base, ":") do base = g.title // a game in a drive's root
 		if g.platform != .None do return tjoin({app.roms_dir, RETRO_PLATFORM_DIR[g.platform], install_name(base)})
 		return tjoin({app.games_dir, install_name(base)})
+	case .Device:
 	}
 	return ""
 }
@@ -118,6 +123,7 @@ install_exists :: proc(g: ^Game, kind: Install_Kind) -> bool {
 	case .Disc: return os.exists(tjoin({dest, install_disc_image(g.disc_serial, g.platform)}))
 	case .Rom: return os.exists(tjoin({dest, filepath.base(g.rom_path)}))
 	case .Dc, .Folder: return os.exists(dest)
+	case .Device:
 	}
 	return false
 }
@@ -185,6 +191,9 @@ install_update :: proc() {
 			install.ejected = true
 			install_cancel()
 		}
+	} else if install.kind == .Device && current_drive_mask() & (1 << u32(install.letter - 'A')) == 0 && !install.ejected {
+		install.ejected = true
+		install_cancel()
 	}
 	if !sync.atomic_load(&install.done) do return
 	thread_end(&install.worker)
@@ -192,6 +201,10 @@ install_update :: proc() {
 	install.ended_at = rl.GetTime()
 	install.ended_ok = install.err == ""
 	switch {
+	case install.ended_ok && install.kind == .Device:
+		install.ended_msg = fmt.bprintf(install.ended_buf[:], "%s  ·  now on %c:", install.title, install.letter)
+		drive_scan_start(.Drive) // its card joins Home
+		sfx_click()
 	case install.ended_ok:
 		lib := install.kind == .Folder && install.platform == .None ? "GAMES" : "GAMES (games_roms)"
 		install.ended_msg = fmt.bprintf(install.ended_buf[:], "%s  ·  now in %s", install.title, lib)
@@ -199,7 +212,7 @@ install_update :: proc() {
 		update_scan_message()
 		sfx_click()
 	case install.ejected:
-		install.ended_msg = fmt.bprintf(install.ended_buf[:], "The disc was removed")
+		install.ended_msg = fmt.bprintf(install.ended_buf[:], install.kind == .Device ? "The device was removed" : "The disc was removed")
 		sfx_back()
 	case install.err == INSTALL_CANCELLED:
 		install.ended_msg = fmt.bprintf(install.ended_buf[:], "Cancelled  ·  nothing was kept")
@@ -237,6 +250,7 @@ install_worker :: proc(data: rawptr) {
 	case .Dc:     err = install_dc(j)
 	case .Folder: err = install_folder(j)
 	case .Rom:    err = install_rom(j)
+	case .Device: err = install_device(j)
 	}
 	if err == "" && sync.atomic_load(&j.cancel) do err = INSTALL_CANCELLED
 	if err != "" do j.err = strings.clone(err)
@@ -490,15 +504,20 @@ install_skip :: proc(fi: os.File_Info, top, in_saber: bool) -> bool {
 	return false
 }
 
-install_tree_size :: proc(dir: string, top: bool, in_saber := false) -> i64 {
+// `largest` (optional) gets the biggest file's size.
+install_tree_size :: proc(dir: string, top: bool, in_saber := false, largest: ^i64 = nil) -> i64 {
 	fis, err := os.read_all_directory_by_path(dir, context.allocator)
 	if err != nil do return 0
 	defer os.file_info_slice_delete(fis, context.allocator)
 	total: i64
 	for fi in fis {
 		if install_skip(fi, top, in_saber) do continue
-		if fi.type == .Directory do total += install_tree_size(fi.fullpath, false, top && fi.name == "_Saber")
-		else if fi.type == .Regular do total += fi.size
+		if fi.type == .Directory {
+			total += install_tree_size(fi.fullpath, false, top && fi.name == "_Saber", largest)
+		} else if fi.type == .Regular {
+			total += fi.size
+			if largest != nil do largest^ = max(largest^, fi.size)
+		}
 	}
 	return total
 }
@@ -560,6 +579,7 @@ Game_Menu_Row :: enum {
 	Play,
 	Install,
 	Cancel_Install,
+	Device, // Install to Device: copies a library game to a drive (device_menu)
 	Browse, // file explorer on the card's drive (fileexplorer.odin)
 	Mods, // the game's Mods menu (mods.odin), when APP/mods has any for it
 	Plugin, // a plugin's game_actions row (Game_Menu_Item.action)
@@ -652,6 +672,7 @@ game_menu_rows :: proc(g: ^Game) -> []Game_Menu_Item {
 	} else if _, can, why := install_kind(g); can || why != "" {
 		append(&rows, Game_Menu_Item{row = .Install})
 	}
+	if device_can(g) && !install_is(g) do append(&rows, Game_Menu_Item{row = .Device})
 	if g.from_drive && g.drive_letter >= 'A' && g.drive_letter <= 'Z' do append(&rows, Game_Menu_Item{row = .Browse})
 	if game_menu.mods_total > 0 do append(&rows, Game_Menu_Item{row = .Mods})
 	for _, i in plugin_game_actions do append(&rows, Game_Menu_Item{row = .Plugin, action = i})
@@ -684,6 +705,7 @@ game_menu_label :: proc(g: ^Game, item: Game_Menu_Item) -> string {
 		total := sync.atomic_load(&install.total_bytes)
 		if total <= 0 do return "Cancel Install"
 		return fmt.tprintf("Cancel Install (%d%%)", int(f64(sync.atomic_load(&install.done_bytes)) * 100 / f64(total)))
+	case .Device: return "Install to Device…"
 	case .Browse: return "Browse Files"
 	case .Mods: return fmt.tprintf("Mods  ·  %d of %d on", game_menu.mods_on, game_menu.mods_total)
 	case .Plugin: return plugin_game_actions[item.action].name
@@ -693,9 +715,24 @@ game_menu_label :: proc(g: ^Game, item: Game_Menu_Item) -> string {
 	return ""
 }
 
+game_menu_icon :: proc(item: Game_Menu_Item) -> Menu_Icon {
+	switch item.row {
+	case .Play:           return game_menu.pick_disc ? .Disc : .Play
+	case .Install:        return .Install
+	case .Cancel_Install: return .Cancel
+	case .Device:         return .Device
+	case .Browse:         return .Folder
+	case .Mods:           return .Mods
+	case .Plugin:         return .Plugin
+	case .Delete:         return .Delete
+	case .Close:          return .Close
+	}
+	return .None
+}
+
 game_menu_sub :: proc(g: ^Game) -> string {
 	if game_menu.pick_disc do return fmt.tprintf("%d discs  ·  choose the one to start", len(g.discs) + 1)
-	if install_is(g) do return "Installing to your library…"
+	if install_is(g) do return install.kind == .Device ? fmt.tprintf("Copying to %c:…", install.letter) : "Installing to your library…"
 	if game_menu.del_armed do return "Warning: deletes the game's files and saves inside its folder"
 	kind, can, why := install_kind(g)
 	switch {
@@ -780,6 +817,9 @@ game_menu_choose :: proc(g: ^Game, item: Game_Menu_Item) {
 		install_cancel()
 		set_status("Cancelling the install of %s…", install.title)
 		game_menu_close()
+	case .Device:
+		game_menu.open = false
+		device_menu_open(g)
 	case .Browse:
 		game_menu.open = false
 		explorer_open(g)
@@ -850,8 +890,12 @@ draw_game_menu :: proc(w, h: f32) {
 	}
 	rows := game_menu_rows(g)
 	labels := make([]string, len(rows), context.temp_allocator)
-	for r, i in rows do labels[i] = game_menu_label(g, r)
-	if clicked := draw_modal_menu(game_menu.title, game_menu_sub(g), labels, game_menu.sel, game_menu.t, w, h, game_menu.open); clicked >= 0 {
+	icons := make([]Menu_Icon, len(rows), context.temp_allocator)
+	for r, i in rows {
+		labels[i] = game_menu_label(g, r)
+		icons[i] = game_menu_icon(r)
+	}
+	if clicked := draw_modal_menu(game_menu.title, game_menu_sub(g), labels, game_menu.sel, game_menu.t, w, h, game_menu.open, icons = icons); clicked >= 0 {
 		if clicked != game_menu.sel {
 			game_menu.armed = false
 			game_menu.del_armed = false
@@ -859,6 +903,517 @@ draw_game_menu :: proc(w, h: f32) {
 		game_menu.sel = clicked
 		game_menu_choose(g, rows[clicked])
 	}
+}
+
+// ---------------------------------------------------------------------------
+// Install to Device (a library game's actions menu): copies it to the root of a USB stick, SD
+// card or other drive as a _Saber game folder, so it shows on Home wherever that drive goes.
+//
+//   _Saber game folder   <drive>:\<folder>\   (same files as the library copy, minus records.ini)
+//   loose ROM / image    <drive>:\<Title>\<rom> (+ the files a .cue / .gdi lists) + _Saber/saber.ini
+//
+// The menu picks the drive, whether box art goes along, and which picture: the current cover
+// (the game's own or a plugin's), the picture beside a ROM, or any other image in the game's
+// folder / _Saber folder. The chosen one becomes _Saber/box.<ext> (box= in saber.ini).
+// Runs as the install job (one at a time, same progress card), into <folder>.part when new.
+
+FAT_MAX_FILE :: 4 * 1024 * 1024 * 1024 - 1
+
+Device_Target :: struct {
+	letter: u8,
+	label:  string, // heap
+	free:   i64,
+	fat:    bool,   // FAT / FAT32: no file of 4 GB or more
+}
+
+Device_Art :: struct {
+	path:  string, // heap
+	label: string, // heap
+}
+
+Device_Row :: enum {
+	Device,
+	Box_Art,
+	Cover,
+	Install,
+	Cancel,
+}
+
+DEVICE_ROW_ICONS := [Device_Row]Menu_Icon {
+	.Device  = .Device,
+	.Box_Art = .Image,
+	.Cover   = .Image,
+	.Install = .Install,
+	.Cancel  = .Close,
+}
+
+DEVICE_ROW_H :: 58
+DEVICE_PREVIEW_PX :: 512
+
+device_menu: struct {
+	open:        bool,
+	t:           f32,
+	sel:         int,
+	armed:       bool, // "Replace on F:" pressed once
+	screen:      Screen,
+	root_buf:    [512]u8,
+	root:        string,
+	title_buf:   [128]u8,
+	title:       string,
+	size:        i64, // bytes the copy needs
+	mask:        u32, // drive mask the list was made from
+	targets:     [dynamic]Device_Target,
+	target:      int,
+	art:         [dynamic]Device_Art,
+	art_sel:     int,
+	with_art:    bool,
+	preview:     rl.Texture2D,
+	has_preview: bool,
+	preview_of:  int, // art index in `preview` (-1 = none)
+}
+
+// Library games with files Saber owns (GAMES / games_roms) can go to a device.
+device_can :: proc(g: ^Game) -> bool {
+	return game_deletable(g) && g.bios_dir == "" && (g.saber_dir != "" || g.rom_path != "")
+}
+
+// "F:\<folder>" for g (temp).
+device_dest :: proc(g: ^Game, letter: u8) -> string {
+	name := g.saber_dir != "" ? filepath.base(strings.trim_right(g.root, "\\/")) : g.title
+	return fmt.tprintf("%c:\\%s", letter, install_name(name))
+}
+
+// A loose ROM's files, relative to its folder: the ROM, then what a .cue / .gdi lists (temp).
+device_rom_files :: proc(rom: string) -> []string {
+	names := make([dynamic]string, context.temp_allocator)
+	append(&names, filepath.base(rom))
+	for n in disc_image_files(rom) do if !filepath.is_abs(n) && !strings.contains(n, "..") do append(&names, n)
+	return names[:]
+}
+
+device_game_size :: proc(g: ^Game) -> i64 {
+	if g.saber_dir != "" do return install_tree_size(g.root, true)
+	total: i64
+	dir := filepath.dir(g.rom_path)
+	for n in device_rom_files(g.rom_path) {
+		if fi, e := os.stat(tjoin({dir, n}), context.temp_allocator); e == nil do total += fi.size
+	}
+	return total
+}
+
+device_menu_game :: proc() -> ^Game {
+	list := device_menu.screen == .Main ? app.drive_games[:] : app.library_games[:]
+	for &g in list do if g.root == device_menu.root do return &g
+	return nil
+}
+
+device_targets_clear :: proc() {
+	for t in device_menu.targets do delete(t.label)
+	clear(&device_menu.targets)
+}
+
+// Writable drives present now (no optical drives, no ignored or system drive, no empty card slot).
+device_menu_list :: proc() {
+	keep: u8 = 0
+	if device_menu.target < len(device_menu.targets) do keep = device_menu.targets[device_menu.target].letter
+	device_targets_clear()
+	device_menu.target = 0
+	mask := current_drive_mask()
+	device_menu.mask = mask
+	for i in 0 ..< u32(26) {
+		letter := rune('A' + i)
+		if mask & (1 << i) == 0 || !is_insertable_drive(letter) || drive_type(letter) == DRIVE_CDROM do continue
+		free, ok := disk_free_bytes(drive_root(letter))
+		if !ok do continue
+		fs := volume_fs_name(u8(letter))
+		if u8(letter) == keep do device_menu.target = len(device_menu.targets)
+		append(&device_menu.targets, Device_Target{u8(letter), strings.clone(volume_label(letter)), free, eq_fold(fs, "FAT") || eq_fold(fs, "FAT32")})
+	}
+}
+
+device_art_clear :: proc() {
+	for a in device_menu.art {
+		delete(a.path)
+		delete(a.label)
+	}
+	clear(&device_menu.art)
+}
+
+device_art_add :: proc(path, label: string) {
+	if path == "" || !os.is_file(path) do return
+	for a in device_menu.art do if eq_fold(a.path, path) do return
+	append(&device_menu.art, Device_Art{strings.clone(path), strings.clone(label)})
+}
+
+// Box art choices, the card's current cover first.
+device_art_collect :: proc(g: ^Game) {
+	device_art_clear()
+	if g.box_file != "" {
+		own := g.saber_dir != "" && path_inside(g.box_file, g.saber_dir)
+		device_art_add(g.box_file, own || g.custom_box ? "Current cover" : "Current cover (downloaded)")
+	}
+	device_art_add(rom_side_cover(g.rom_path), "Picture beside the ROM")
+	dirs := [2]string{g.saber_dir, g.saber_dir != "" ? g.root : ""}
+	for dir in dirs {
+		if dir == "" do continue
+		fis, _ := list_dir(dir)
+		for fi in fis {
+			if fi.type != .Regular || !has_ext(fi.name, ".png", ".jpg", ".jpeg", ".bmp") do continue
+			if g.logo_file != "" && eq_fold(fi.fullpath, g.logo_file) do continue
+			device_art_add(fi.fullpath, fi.name)
+		}
+	}
+}
+
+device_preview_unload :: proc() {
+	unload_tex(&device_menu.preview, &device_menu.has_preview)
+	device_menu.preview_of = -1
+}
+
+// Outside the draw pass: loads the focused cover's preview.
+device_preview_update :: proc() {
+	want := device_menu.with_art && device_menu.art_sel < len(device_menu.art) ? device_menu.art_sel : -1
+	if want == device_menu.preview_of do return
+	device_preview_unload()
+	if want < 0 do return
+	device_menu.preview, device_menu.has_preview = load_texture_smooth(device_menu.art[want].path, DEVICE_PREVIEW_PX)
+	device_menu.preview_of = want
+}
+
+device_menu_open :: proc(g: ^Game) {
+	device_preview_unload()
+	device_menu.screen = game_menu.screen
+	device_menu.root = fmt.bprint(device_menu.root_buf[:], g.root)
+	device_menu.title = fmt.bprint(device_menu.title_buf[:], g.title)
+	device_menu.size = device_game_size(g)
+	device_menu.target = 0
+	device_menu_list()
+	device_art_collect(g)
+	device_menu.art_sel = 0
+	device_menu.with_art = len(device_menu.art) > 0
+	device_menu.sel = 0
+	device_menu.armed = false
+	device_menu.open = true
+	device_preview_update()
+	sfx_click()
+}
+
+// back: return to the game's actions menu.
+device_menu_close :: proc(back: bool) {
+	device_menu.open = false
+	sfx_back()
+	if !back || game_menu_game() == nil do return
+	game_menu.armed, game_menu.del_armed = false, false
+	game_menu.open = true
+}
+
+device_menu_rows :: proc() -> []Device_Row {
+	rows := make([dynamic]Device_Row, context.temp_allocator)
+	append(&rows, Device_Row.Device, Device_Row.Box_Art)
+	if device_menu.with_art && len(device_menu.art) > 0 do append(&rows, Device_Row.Cover)
+	append(&rows, Device_Row.Install, Device_Row.Cancel)
+	return rows[:]
+}
+
+device_target :: proc() -> ^Device_Target {
+	if device_menu.target < len(device_menu.targets) do return &device_menu.targets[device_menu.target]
+	return nil
+}
+
+device_menu_input :: proc() {
+	g := device_menu_game()
+	if g == nil {
+		device_menu.open = false // the library was rescanned without it
+		return
+	}
+	if current_drive_mask() != device_menu.mask {
+		device_menu_list()
+		device_menu.armed = false
+	}
+	rows := device_menu_rows()
+	device_menu.sel = clamp(device_menu.sel, 0, len(rows) - 1)
+	if nav_list(&device_menu.sel, len(rows)) do device_menu.armed = false
+	if input.cancel || input.action || input.power {
+		device_menu_close(!input.power)
+		return
+	}
+	row := rows[device_menu.sel]
+	switch {
+	case input.left || input.right: device_menu_step(row, input.left ? -1 : 1)
+	case input.confirm: device_menu_choose(g, row)
+	}
+	device_preview_update()
+}
+
+// Left / Right on a value row.
+device_menu_step :: proc(row: Device_Row, d: int) {
+	#partial switch row {
+	case .Device:
+		if len(device_menu.targets) < 2 do return
+		device_menu.target = cycle(device_menu.target, d, len(device_menu.targets))
+		device_menu.armed = false
+	case .Box_Art:
+		if len(device_menu.art) == 0 do return
+		device_menu.with_art = !device_menu.with_art
+	case .Cover:
+		if len(device_menu.art) < 2 do return
+		device_menu.art_sel = cycle(device_menu.art_sel, d, len(device_menu.art))
+	case: return
+	}
+	sfx_click()
+}
+
+device_menu_choose :: proc(g: ^Game, row: Device_Row) {
+	switch row {
+	case .Device, .Box_Art, .Cover: device_menu_step(row, 1)
+	case .Install: device_install(g)
+	case .Cancel: device_menu_close(true)
+	}
+}
+
+device_install :: proc(g: ^Game) {
+	t := device_target()
+	why := ""
+	switch {
+	case install.running: why = fmt.tprintf("Already installing %s  ·  one install at a time", install.title)
+	case t == nil: why = "Plug in a USB stick, SD card or drive first"
+	case !os.exists(drive_root(rune(t.letter))): why = "That device is gone"
+	}
+	if why != "" {
+		set_status("%s", why)
+		sfx_back()
+		return
+	}
+	dest := device_dest(g, t.letter)
+	if os.exists(dest) && !confirm_twice(&device_menu.armed) do return
+	install_free()
+	install.kind = .Device
+	install.letter = t.letter
+	install.platform = g.platform
+	install.game_root = strings.clone(g.root)
+	install.title = strings.clone(g.title)
+	install.serial = strings.clone(g.disc_serial)
+	install.mod_name = strings.clone(g.mod_name)
+	install.src_folder = g.saber_dir != ""
+	install.src = strings.clone(install.src_folder ? g.root : g.rom_path)
+	install.strip_art = !device_menu.with_art
+	if device_menu.with_art && device_menu.art_sel < len(device_menu.art) do install.box = strings.clone(device_menu.art[device_menu.art_sel].path)
+	install.fat = t.fat
+	install.dest = strings.clone(dest)
+	install.ejected = false
+	install.started = rl.GetTime()
+	install.ended_at = 0
+	sync.atomic_store(&install.done_bytes, 0)
+	sync.atomic_store(&install.total_bytes, 0)
+	sync.atomic_store(&install.cancel, false)
+	sync.atomic_store(&install.done, false)
+	install.running = true
+	install.worker = thread.create_and_start_with_data(&install, install_worker)
+	set_status("Copying %s to %c:…", g.title, t.letter)
+	device_menu.open = false
+	sfx_click()
+}
+
+// Worker: the copy, then the copy's saber.ini (new for a loose ROM; box= set or dropped).
+install_device :: proc(j: ^Install_Job) -> string {
+	root := fmt.tprintf("%c:\\", j.letter)
+	if !os.exists(root) do return "The device is gone"
+	names: []string // loose ROM: its files, relative to src_dir
+	src_dir := ""
+	total, largest: i64
+	if j.src_folder {
+		total = install_tree_size(j.src, true, largest = &largest)
+	} else {
+		src_dir = filepath.dir(j.src)
+		names = device_rom_files(j.src)
+		for n in names {
+			fi, e := os.stat(tjoin({src_dir, n}), context.temp_allocator)
+			if e != nil do return fmt.tprintf("Missing %s", n)
+			total += fi.size
+			largest = max(largest, fi.size)
+		}
+	}
+	if j.box != "" {
+		if fi, e := os.stat(j.box, context.temp_allocator); e == nil do total += fi.size
+	}
+	sync.atomic_store(&j.total_bytes, total)
+	if j.fat && largest > FAT_MAX_FILE {
+		return fmt.tprintf("%c: is FAT32, which can't hold files over 4 GB (format it as exFAT or NTFS)", j.letter)
+	}
+	if e := install_check_space(root, total); e != "" do return e
+
+	// a copy already there is copied over (files only on the device stay); a new one goes
+	// through <folder>.part
+	replace := os.exists(j.dest)
+	out := replace ? j.dest : strings.concatenate({j.dest, INSTALL_PART}, context.temp_allocator)
+	if !replace do os.remove_all(out)
+	success := false
+	defer if !success && !replace do os.remove_all(out)
+	if j.src_folder {
+		if e := install_copy_tree(j, j.src, out, true); e != "" do return e
+	} else {
+		if os.make_directory_all(out) != nil do return "Couldn't create the game folder on the device"
+		for n in names {
+			dst := tjoin({out, n})
+			os.make_directory_all(filepath.dir(dst))
+			if e := install_copy_file(j, tjoin({src_dir, n}), dst); e != "" do return e
+		}
+	}
+	if e := install_device_ini(j, out, len(names) > 0 ? names[0] : ""); e != "" do return e
+	if !replace && os.rename(out, j.dest) != nil do return "Couldn't finish the copy"
+	success = true
+	return ""
+}
+
+install_device_ini :: proc(j: ^Install_Job, dir, rom: string) -> string {
+	saber := tjoin({dir, "_Saber"})
+	ini_path := tjoin({saber, "saber.ini"})
+	text: string
+	if old, e := os.read_entire_file(ini_path, context.temp_allocator); e == nil {
+		text = string(old)
+	} else if rom != "" {
+		if os.make_directory_all(saber) != nil do return "Couldn't create the game's _Saber folder"
+		text = fmt.tprintf("[game]\ntitle=%s\ntags=%s\nplatform=%s\nrom=%s\n", j.title, RETRO_PLATFORM_NAME[j.platform], RETRO_PLATFORM_DIR[j.platform], rom)
+		if j.serial != "" do text = ini_set(text, "serial", j.serial)
+		if j.mod_name != "" do text = ini_set(text, "mod", j.mod_name)
+	} else {
+		return "" // a _Saber game always has one; nothing to change without it
+	}
+	old_box, _ := ini_get(text, "box")
+	if old_box == "" do old_box = "box.png"
+	switch {
+	case j.box != "":
+		ext := ascii_lower(filepath.ext(j.box), context.temp_allocator)
+		name := fmt.tprintf("box%s", ext != "" ? ext : ".png")
+		if e := install_copy_file(j, j.box, tjoin({saber, name})); e != "" do return e
+		text = ini_set(text, "box", name)
+	case j.strip_art:
+		// without box art: the copy loses its cover file (only one inside _Saber) and box=
+		if !strings.contains(old_box, "..") && !filepath.is_abs(old_box) do os.remove(tjoin({saber, old_box}))
+		text = ini_set(text, "box", "")
+	}
+	if os.write_entire_file(ini_path, text) != nil do return "Couldn't write the game's saber.ini"
+	return ""
+}
+
+draw_device_menu :: proc(w, h: f32) {
+	if !modal_fade(&device_menu.t, device_menu.open) {
+		if device_menu.has_preview do device_preview_unload()
+		return
+	}
+	g := device_menu_game()
+	if g == nil {
+		device_menu.open = false
+		return
+	}
+	t := device_menu.t
+	rows := device_menu_rows()
+	r := modal_panel({0, 0, w, h}, min(w - PAD * 2, 640), 104 + f32(len(rows)) * (DEVICE_ROW_H + 8) + 20, t)
+	if t < 0.5 do return
+	draw_t_fit(fmt.tprintf("Install to Device  ·  %s", device_menu.title), r.x + 28, r.y + 26, r.width - 56, 26, COL_TEXT, true)
+	draw_t_fit(device_menu_sub(g), r.x + 28, r.y + 62, r.width - 56, 15, COL_MUTED, false)
+	inside := false
+	for row, i in rows {
+		rr := rl.Rectangle{r.x + 24, r.y + 104 + f32(i) * (DEVICE_ROW_H + 8), r.width - 48, DEVICE_ROW_H}
+		hovered := device_menu.open && mouse_over(rr, true)
+		if hovered {
+			inside = true
+			if i != device_menu.sel do device_menu.armed = false
+			device_menu.sel = i
+		}
+		focused := i == device_menu.sel
+		if row == .Install || row == .Cancel {
+			if ui_button(fmt.tprintf("devmenu-%d", i), rr, device_menu_label(row), focused, true, DEVICE_ROW_ICONS[row]) do device_menu_choose(g, row)
+			continue
+		}
+		if hovered do hover_enter(fmt.tprintf("devmenu-%d", i))
+		draw_panel(rr, focused)
+		cy := rr.y + rr.height * 0.5
+		draw_menu_icon(DEVICE_ROW_ICONS[row], {rr.x + 22 + MENU_ICON_R, cy}, MENU_ICON_R, focused ? COL_ACCENT : COL_MUTED)
+		lx := rr.x + 22 + MENU_ICON_R * 2 + 14
+		draw_t(device_menu_label(row), lx, cy - 10, 20, focused ? COL_TEXT : COL_MUTED)
+		// value, right-aligned between < >
+		value, can_step := device_menu_value(row)
+		vx := lx + 130
+		vw := rr.x + rr.width - 44 - vx
+		tw := min(measure_t(value, 18), vw)
+		draw_t_fit(value, rr.x + rr.width - 44 - tw, cy - 9, vw, 18, focused ? COL_TEXT : COL_MUTED, focused)
+		if can_step {
+			ac := focused ? COL_ACCENT : COL_FAINT
+			ax := rr.x + rr.width - 26
+			icon_tri({ax - 5, cy - 7}, {ax - 5, cy + 7}, {ax + 3, cy}, ac)
+			bx := rr.x + rr.width - 52 - tw
+			icon_tri({bx + 5, cy - 7}, {bx + 5, cy + 7}, {bx - 3, cy}, ac)
+		}
+		if hovered && rl.IsMouseButtonPressed(.LEFT) {
+			// the left arrow steps back, anywhere else forward
+			mx := rl.GetMousePosition().x
+			device_menu_step(row, can_step && mx < rr.x + rr.width - 44 - tw && mx > rr.x + rr.width - 44 - tw - 30 ? -1 : 1)
+		}
+	}
+	if device_menu.open && !inside && clicked_outside(r) do device_menu_close(true)
+
+	// the chosen cover, beside the panel
+	if device_menu.with_art && device_menu.has_preview {
+		room := (w - r.width) * 0.5 - 48
+		pw := min(room, 280)
+		if pw >= 120 {
+			pr := rl.Rectangle{r.x + r.width + 20, r.y, pw, min(r.height, pw * 1.45)}
+			draw_panel(pr, false, with_alpha(COL_PANEL_SOLID, u8(244 * t)))
+			draw_t("Box art", pr.x + 14, pr.y + 12, 16, COL_MUTED)
+			draw_texture_contain(device_menu.preview, {pr.x + 14, pr.y + 40, pr.width - 28, pr.height - 54})
+		}
+	}
+}
+
+device_menu_label :: proc(row: Device_Row) -> string {
+	switch row {
+	case .Device:  return "Device"
+	case .Box_Art: return "Box art"
+	case .Cover:   return "Picture"
+	case .Install:
+		t := device_target()
+		if t == nil do return "Install"
+		if device_menu.armed do return fmt.tprintf("Press Again to Replace on %c:", t.letter)
+		g := device_menu_game()
+		if g != nil && os.exists(device_dest(g, t.letter)) do return fmt.tprintf("Replace on %c:", t.letter)
+		return fmt.tprintf("Install to %c:", t.letter)
+	case .Cancel:  return "Cancel"
+	}
+	return ""
+}
+
+// A value row's text, and whether Left / Right change it.
+device_menu_value :: proc(row: Device_Row) -> (string, bool) {
+	#partial switch row {
+	case .Device:
+		t := device_target()
+		if t == nil do return "None found", false
+		v := fmt.tprintf("%c:  %s  ·  %s free", t.letter, t.label, fmt_bytes(t.free))
+		if t.fat do v = fmt.tprintf("%s  ·  FAT32", v)
+		return v, len(device_menu.targets) > 1
+	case .Box_Art:
+		if len(device_menu.art) == 0 do return "None found", false
+		return device_menu.with_art ? "Include" : "Don't include", true
+	case .Cover:
+		if device_menu.art_sel >= len(device_menu.art) do return "", false
+		a := device_menu.art[device_menu.art_sel]
+		if len(device_menu.art) == 1 do return a.label, false
+		return fmt.tprintf("%s  (%d / %d)", a.label, device_menu.art_sel + 1, len(device_menu.art)), true
+	}
+	return "", false
+}
+
+device_menu_sub :: proc(g: ^Game) -> string {
+	t := device_target()
+	size := fmt_bytes(device_menu.size)
+	switch {
+	case install.running: return fmt.tprintf("Wait for %s to finish installing", install.title)
+	case t == nil: return "Plug in a USB stick, SD card or drive to copy the game to"
+	case device_menu.size + INSTALL_SPARE > t.free: return fmt.tprintf("Not enough space on %c:  ·  needs %s, %s free", t.letter, size, fmt_bytes(t.free))
+	case os.exists(device_dest(g, t.letter)): return fmt.tprintf("%s  ·  already on %c:, replacing copies over it", size, t.letter)
+	}
+	return fmt.tprintf("%s  ·  copies to %s", size, device_dest(g, t.letter))
 }
 
 // ---------------------------------------------------------------------------
@@ -883,13 +1438,15 @@ draw_install_card :: proc(w, h: f32) {
 	tx := r.x + 100
 	tw := r.width - (tx - r.x) - 22
 	if !install.running {
-		draw_t(install.ended_ok ? "Installed" : "Install Stopped", tx, r.y + 24, 21, COL_TEXT)
+		device := install.kind == .Device
+		draw_t(install.ended_ok ? (device ? "Copied" : "Installed") : (device ? "Copy Stopped" : "Install Stopped"), tx, r.y + 24, 21, COL_TEXT)
 		draw_t_fit(install.ended_msg, tx, r.y + 56, tw, 15, COL_MUTED, false)
 		return
 	}
 	done := sync.atomic_load(&install.done_bytes)
 	total := sync.atomic_load(&install.total_bytes)
-	draw_t_fit(fmt.tprintf("Installing %s", install.title), tx, r.y + 18, tw, 19, COL_TEXT, false)
+	head := install.kind == .Device ? fmt.tprintf("Copying %s to %c:", install.title, install.letter) : fmt.tprintf("Installing %s", install.title)
+	draw_t_fit(head, tx, r.y + 18, tw, 19, COL_TEXT, false)
 	elapsed := now - install.started
 	line, frac := progress_line(done, total, elapsed > 2 && total > done ? f64(done) / max(elapsed, 0.001) : 0, "Preparing…")
 	if sync.atomic_load(&install.cancel) do line = "Cancelling…"
@@ -932,7 +1489,13 @@ BIOS_KNOWN := [?]Bios_Known {
 	{"disksys.rom", .NES, ""},
 	{"BS-X.bin", .SNES, ""}, {"STBIOS.bin", .SNES, ""},
 	{"syscard3.pce", .PCE, ""}, {"syscard2.pce", .PCE, ""}, {"syscard1.pce", .PCE, ""}, {"gexpress.pce", .PCE, ""},
+	// Switch: the console's keys, kept here for the Switch emulator's app script to hand over (Eden: app.lua)
+	{"prod.keys", .SWITCH, SWITCH_KEYS_DIR}, {"title.keys", .SWITCH, SWITCH_KEYS_DIR},
 }
+
+// Switch firmware: the .nca files of one firmware dump (a folder of ~200), see bios_is_switch_fw.
+SWITCH_KEYS_DIR :: "switch/keys"
+SWITCH_FW_DIR :: "switch/firmware"
 
 PS2_BIOS_SIZE :: 4 * 1024 * 1024
 BIOS_MAX_DEPTH :: 3
@@ -1021,6 +1584,11 @@ bios_walk :: proc(out: ^[dynamic]Bios_File, dir: string, depth: int) {
 			f.name, f.platform = "PS3UPDAT.PUP", .PS3
 			f.dest = retro_dir("system", "rpcs3", "firmware", "PS3UPDAT.PUP")
 		}
+		if f.platform == .None && eq_fold(filepath.ext(fi.name), ".nca") && bios_fw_folder_ok(out[:], dir) {
+			// firmware: every .nca of the first folder holding any (two firmware versions never mix)
+			f.name, f.platform = fi.name, .SWITCH
+			f.dest = retro_dir("system", SWITCH_FW_DIR, fi.name)
+		}
 		if f.platform == .None do continue
 		// the same file twice (say bios/ and bios/ps1/): keep the first
 		dup := false
@@ -1029,6 +1597,32 @@ bios_walk :: proc(out: ^[dynamic]Bios_File, dir: string, depth: int) {
 		f.dest = strings.clone(f.dest, context.temp_allocator)
 		append(out, f)
 		if f.platform == .PS2 do bios_ps2_companions(out, fis, fi.name)
+	}
+}
+
+// A Switch firmware .nca in `dir` is taken unless firmware from another folder was found first.
+bios_fw_folder_ok :: proc(found: []Bios_File, dir: string) -> bool {
+	for o in found {
+		if o.platform != .SWITCH || !eq_fold(filepath.ext(o.src), ".nca") do continue
+		odir, _ := filepath.split(o.src) // no allocation: runs per file on the scan thread
+		return strings.trim_right(odir, `\/`) == strings.trim_right(dir, `\/`)
+	}
+	return true
+}
+
+// Installing Switch firmware replaces the one there: .nca files the new set doesn't have are deleted
+// first (a firmware is one consistent set of titles).
+bios_fw_clear_stale :: proc() {
+	keep := make(map[string]bool, context.temp_allocator)
+	any_fw := false
+	for f in bios_menu.files do if f.platform == .SWITCH && eq_fold(filepath.ext(f.dest), ".nca") {
+		keep[ascii_lower(filepath.base(f.dest), context.temp_allocator)] = true
+		any_fw = true
+	}
+	if !any_fw do return
+	fis, _ := list_dir(retro_dir("system", SWITCH_FW_DIR))
+	for fi in fis {
+		if fi.type == .Regular && !keep[ascii_lower(fi.name, context.temp_allocator)] do os.remove(fi.fullpath)
 	}
 }
 
@@ -1115,7 +1709,7 @@ bios_menu_refresh :: proc() {
 	for f in bios_find(bios_menu.root) {
 		c := f
 		c.src = strings.clone(f.src)
-		c.name = filepath.base(c.src) if f.platform == .PS2 else f.name
+		c.name = filepath.base(c.src) if f.platform == .PS2 || f.platform == .SWITCH else f.name // their own names: f.name is temp
 		c.dest = strings.clone(f.dest)
 		// big files (PS3 firmware) only match by size here; copies are verified byte for byte
 		c.installed = files_same(f.src, f.dest, quick = true)
@@ -1203,6 +1797,7 @@ bios_install :: proc(platform: Retro_Platform) {
 		bios_install_report(platform, 0, 0)
 		return
 	}
+	if platform == .None || platform == .SWITCH do bios_fw_clear_stale()
 	sfx_click()
 	bios_job.thread = thread.create_and_start(bios_job_run)
 }
@@ -1420,6 +2015,7 @@ BIOS_STYLE := [Retro_Platform]Bios_Style {
 	.WII   = {.Disc, {188, 208, 228, 255}, "Wii"},
 	.PS3   = {.Disc, {150, 150, 160, 255}, "PS3"},
 	.N3DS  = {.Dual_Screen, {222, 70, 70, 255}, "3DS"},
+	.SWITCH = {.Wide_Handheld, {230, 64, 64, 255}, "Switch"},
 }
 
 // A rounded tile tinted with the console's colour, its device drawn inside.

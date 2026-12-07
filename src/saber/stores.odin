@@ -1152,6 +1152,10 @@ app_store_register :: proc(idx: int, exe: string, linked: bool) {
 		app_store_fail(p, fmt.tprintf("Couldn't write %s", app_store_toml(p)))
 		return
 	}
+	// the recipe stays as the app's script (preconfig / actions, app_script_* in library.odin)
+	if data, err := os.read_entire_file(tjoin({stage, "app.lua"}), context.temp_allocator); err == nil {
+		_ = os.write_entire_file(tjoin({app_dir_of(p.folder), "app.lua"}), data)
+	}
 	os.remove_all(stage)
 	p.state = .Installed
 	apps_rescan()
@@ -1221,6 +1225,7 @@ app_store_remove_press :: proc(idx: int) {
 App_Delete_Plan :: struct {
 	program:   string, // install folder to delete ("" = leave the program alone)
 	uninstall: string, // command to run first (`uninstall=`), relative to program
+	script:    string, // the store's app.lua copy beside the toml ("" = none / not ours)
 }
 
 app_delete_plan :: proc(toml_path: string) -> (plan: App_Delete_Plan) {
@@ -1234,6 +1239,7 @@ app_delete_plan :: proc(toml_path: string) -> (plan: App_Delete_Plan) {
 		plan.program = prog
 		plan.uninstall, _ = ini_get(text, "uninstall")
 	}
+	if store != "" && !eq_fold(dir, app.apps_dir) && os.exists(tjoin({dir, "app.lua"})) do plan.script = tjoin({dir, "app.lua"})
 	return
 }
 
@@ -1249,9 +1255,10 @@ app_delete_toml :: proc(toml_path, name: string, uninstall := false) -> bool {
 	plan := app_delete_plan(toml_path)
 	dir := filepath.dir(toml_path)
 	stem := filepath.stem(toml_path)
-	program := strings.clone(plan.program)
+	program, script := strings.clone(plan.program), strings.clone(plan.script)
 	defer delete(program)
-	plan.program = program
+	defer delete(script)
+	plan.program, plan.script = program, script
 	if uninstall && plan.uninstall != "" do app_run_uninstaller(plan.uninstall, program, name)
 	if eq_fold(app.settings.autostart_app, filepath.base(toml_path)) {
 		app.settings.autostart_app = ""
@@ -1262,6 +1269,7 @@ app_delete_toml :: proc(toml_path, name: string, uninstall := false) -> bool {
 	if os.remove(toml_path) != nil && os.exists(toml_path) do ok = false
 	for ext in ([]string{".png", ".jpg", ".jpeg", ".webp"}) do os.remove(tjoin({dir, fmt.tprintf("%s%s", stem, ext)}))
 	if plan.program != "" && os.remove_all(plan.program) != nil do ok = false
+	if plan.script != "" do os.remove(plan.script)
 	if !eq_fold(dir, app.apps_dir) do os.remove(dir) // only succeeds when empty
 	for &sp in store.plugins {
 		if sp.kind == .App && sp.state == .Installed && eq_fold(app_store_toml(&sp), toml_path) do sp.state = .Available

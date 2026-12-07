@@ -213,6 +213,14 @@ PLUGIN_API := [?]struct {
 	{"Open_Url", lua_open_url},
 	{"Clipboard", lua_clipboard},
 	{"Play_Rom", lua_play_rom},
+	{"Ini_Get", lua_ini_get},
+	{"Ini_Set", lua_ini_set},
+	{"Send_Keys", lua_send_keys},
+	{"Link_Dir", lua_link_dir},
+	{"Link_Target", lua_link_target},
+	{"Unlink_Dir", lua_unlink_dir},
+	{"Run", lua_run},
+	{"Run_Status", lua_run_status},
 }
 
 lua_set_global_string :: proc(L: ^lua_State, name: cstring, value: string) {
@@ -222,7 +230,7 @@ lua_set_global_string :: proc(L: ^lua_State, name: cstring, value: string) {
 
 // A fresh Lua state with the plugin API (plus the channel API and globals for a channel) that ran
 // `script`: its returned table is left on the stack. nil + the error when it failed (state closed).
-lua_saber_state :: proc(script, dir: string, channel := false) -> (L: ^lua_State, err: string) {
+lua_saber_state :: proc(script, dir: string, channel := false, save_kind := "") -> (L: ^lua_State, err: string) {
 	L = lua_new_state()
 	luaL_openlibs(L)
 	lua_createtable(L, 0, 4)
@@ -234,7 +242,7 @@ lua_saber_state :: proc(script, dir: string, channel := false) -> (L: ^lua_State
 	lua_set_global_string(L, "SABER_DIR", app.exe_dir)
 	lua_set_global_string(L, "GAMES_DIR", app.games_dir)
 	lua_set_global_string(L, "ROMS_DIR", app.roms_dir)
-	save := save_dir(dir, channel)
+	save := save_kind != "" ? tjoin({app.exe_dir, "savedata", save_kind, filepath.base(strings.trim_right(dir, "/\\"))}) : save_dir(dir, channel)
 	os.make_directory_all(save)
 	lua_set_global_string(L, "SAVE_DIR", save)
 	for f in PLUGIN_API do lua_register(L, f.name, f.fn)
@@ -1482,6 +1490,9 @@ lua_new_state :: proc() -> ^lua_State {
 //   Rescan_Library()                           re-reads GAMES (after adding a game folder)
 //   Rescan_Channels()                          re-reads CHANNELS (deferred until no channel runs)
 //   Remove_Dir(path) -> true | nil, err        deletes a folder and everything in it (only inside SABER_DIR or a theme in THEMES_DIR)
+//   Ini_Get(path, section, key) -> value | nil   sectioned ini files (other programs' configs), value raw
+//   Ini_Set(path, section, key, value | {k = v, ...}) -> true | nil, err   value nil removes; keeps the rest
+//   Send_Keys("Ctrl+P") -> bool                presses keys in the foreground program (app in_app_actions: after the overlay closes)
 //   Relative paths = the plugin's / channel's folder.
 
 lua_push_json :: proc(L: ^lua_State, v: json.Value, depth: int) {
@@ -1581,6 +1592,164 @@ lua_rescan_channels :: proc "c" (L: ^lua_State) -> c.int {
 	context = runtime.default_context()
 	chan.rescan_req = true
 	return 0
+}
+
+// Ini_Get(path, section, key) -> raw value (quotes kept) | nil. Section "" = before the first header.
+lua_ini_get :: proc "c" (L: ^lua_State) -> c.int {
+	context = runtime.default_context()
+	path := lua_plugin_path(L, lua_string(L, 1))
+	data, err := os.read_entire_file(path, context.temp_allocator)
+	if err != nil {
+		lua_pushnil(L)
+		return 1
+	}
+	v, found := ini_section_get(string(data), lua_string(L, 2), lua_string(L, 3))
+	if !found {
+		lua_pushnil(L)
+		return 1
+	}
+	lua_pushlstring(L, raw_data(v), c.size_t(len(v)))
+	return 1
+}
+
+// Ini_Set(path, section, key, value) or Ini_Set(path, section, {key = value, ...}) -> true | nil, err.
+// value nil removes the key; booleans / numbers are written as text. The file (and section) is
+// created when missing; other lines and the line endings are kept.
+lua_ini_set :: proc "c" (L: ^lua_State) -> c.int {
+	context = runtime.default_context()
+	path := lua_plugin_path(L, lua_string(L, 1))
+	if path == "" do return lua_fail(L, "Ini_Set: missing path")
+	section := strings.clone(lua_string(L, 2), context.temp_allocator)
+	data, _ := os.read_entire_file(path, context.temp_allocator)
+	text := string(data)
+	value_text :: proc(L: ^lua_State, idx: c.int) -> (string, bool) {
+		switch lua_type(L, idx) {
+		case LUA_TNIL:     return "", false
+		case LUA_TBOOLEAN: return lua_toboolean(L, idx) != 0 ? "true" : "false", true
+		case LUA_TNUMBER:
+			n := lua_tonumberx(L, idx, nil)
+			if n == f64(i64(n)) do return fmt.tprintf("%d", i64(n)), true
+		}
+		return strings.clone(lua_string(L, idx), context.temp_allocator), true
+	}
+	if lua_type(L, 3) == LUA_TTABLE {
+		for key in lua_table_keys_at(L, 3) {
+			lua_getfield(L, 3, text_cs(key))
+			v, set := value_text(L, -1)
+			lua_pop(L, 1)
+			text = ini_section_set(text, section, key, v, remove = !set)
+		}
+	} else {
+		key := lua_string(L, 3)
+		if key == "" do return lua_fail(L, "Ini_Set: missing key")
+		v, set := value_text(L, 4)
+		text = ini_section_set(text, section, key, v, remove = !set)
+	}
+	os.make_directory_all(filepath.dir(path))
+	if os.write_entire_file(path, transmute([]u8)text) != nil do return lua_fail(L, fmt.tprintf("Ini_Set: couldn't write %s", path))
+	lua_pushboolean(L, 1)
+	return 1
+}
+
+lua_table_keys_at :: proc(L: ^lua_State, idx: c.int) -> []string {
+	lua_pushvalue(L, idx)
+	defer lua_pop(L, 1)
+	return lua_table_keys(L)
+}
+
+// Send_Keys("Ctrl+P") -> bool: presses a key combination in the foreground program. From an app's
+// in_app_actions (the Home-button overlay is up) it's pressed once the overlay has closed and the app
+// has its focus back; several calls press in order.
+lua_send_keys :: proc "c" (L: ^lua_State) -> c.int {
+	context = runtime.default_context()
+	seq := lua_string(L, 1)
+	if app_script.in_overlay {
+		append(&app_script.keys, strings.clone(seq))
+		lua_pushboolean(L, 1)
+		return 1
+	}
+	lua_pushboolean(L, send_keys(seq) ? 1 : 0)
+	return 1
+}
+
+// Link_Dir(link, target) -> true | nil, err: makes the folder `link` show the folder `target`'s files
+// (a directory junction: nothing is copied). An existing link at `link` is replaced; a real folder or
+// file there is left alone (error). The parent of `link` must exist.
+lua_link_dir :: proc "c" (L: ^lua_State) -> c.int {
+	context = runtime.default_context()
+	link := lua_plugin_path(L, lua_string(L, 1))
+	target := lua_plugin_path(L, lua_string(L, 2))
+	if link == "" || target == "" do return lua_fail(L, "Link_Dir: missing path")
+	if !os.is_dir(target) do return lua_fail(L, "Link_Dir: the target folder doesn't exist")
+	if _, is_link := dir_link_target(link); is_link {
+		if !dir_unlink(link) do return lua_fail(L, "Link_Dir: couldn't replace the old link")
+	} else if os.exists(link) {
+		return lua_fail(L, "Link_Dir: a folder or file is already there")
+	}
+	if !dir_link(link, target) do return lua_fail(L, "Link_Dir: couldn't create the link")
+	lua_pushboolean(L, 1)
+	return 1
+}
+
+// Link_Target(path) -> the folder a link made by Link_Dir (or any junction / folder symlink) points
+// to, nil for anything else.
+lua_link_target :: proc "c" (L: ^lua_State) -> c.int {
+	context = runtime.default_context()
+	target, ok := dir_link_target(lua_plugin_path(L, lua_string(L, 1)))
+	if !ok {
+		lua_pushnil(L)
+		return 1
+	}
+	lua_pushstring(L, text_cs(target))
+	return 1
+}
+
+// Unlink_Dir(path) -> bool: removes a link only; never a real folder, never the files it showed.
+lua_unlink_dir :: proc "c" (L: ^lua_State) -> c.int {
+	context = runtime.default_context()
+	lua_pushboolean(L, dir_unlink(lua_plugin_path(L, lua_string(L, 1))) ? 1 : 0)
+	return 1
+}
+
+// Programs started by Run, by id (closed once Run_Status has reported their exit).
+lua_runs: map[i64]Proc_Info
+lua_run_last: i64
+
+// Run(exe, args [, dir]) -> id | nil, err: starts a program with no window and returns at once (an
+// unpacker, a converter...). args = the rest of its command line (quote paths yourself); dir = its
+// working folder (default: the exe's). Poll Run_Status(id).
+lua_run :: proc "c" (L: ^lua_State) -> c.int {
+	context = runtime.default_context()
+	exe := lua_plugin_path(L, lua_string(L, 1))
+	if exe == "" || !os.exists(exe) do return lua_fail(L, fmt.tprintf("Run: %s doesn't exist", exe))
+	dir := lua_plugin_path(L, lua_string(L, 3))
+	if dir == "" do dir = filepath.dir(exe)
+	pi, ok := spawn_hidden(exe, exe_command(exe, lua_string(L, 2)), dir)
+	if !ok do return lua_fail(L, fmt.tprintf("Run: couldn't start %s", filepath.base(exe)))
+	lua_run_last += 1
+	lua_runs[lua_run_last] = pi
+	lua_pushinteger(L, lua_run_last)
+	return 1
+}
+
+// Run_Status(id) -> "running" | its exit code (once; the id is forgotten after) | nil (unknown id).
+lua_run_status :: proc "c" (L: ^lua_State) -> c.int {
+	context = runtime.default_context()
+	id := i64(lua_tonumberx(L, 1, nil))
+	pi, ok := lua_runs[id]
+	if !ok {
+		lua_pushnil(L)
+		return 1
+	}
+	code, done := proc_exit_code(proc_handle(pi))
+	if !done {
+		lua_pushstring(L, "running")
+		return 1
+	}
+	proc_release(pi)
+	delete_key(&lua_runs, id)
+	lua_pushinteger(L, i64(code))
+	return 1
 }
 
 // Only below the APP folder or a theme folder in themes/ (dev: ../themes; never themes/default), never

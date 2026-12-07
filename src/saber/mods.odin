@@ -134,14 +134,16 @@ mods_game_folders :: proc(g: ^Game) -> []string {
 	return out[:]
 }
 
-// The mods (sub-folders with a mod.lua; "_" / "." folders skipped) of a <Game> folder (temp).
-mods_in_folder :: proc(dir: string) -> []os.File_Info {
+// The mods of a <Game> folder (temp): sub-folders with a mod.lua, or for games played by an external
+// emulator (`files`) every sub-folder (file mods: romfs / exefs / cheats... the emulator loads itself,
+// see ext_emu_mods). "_" / "." folders are skipped.
+mods_in_folder :: proc(dir: string, files := false) -> []os.File_Info {
 	entries, ok := list_dir(dir)
 	if !ok do return nil
 	out := make([dynamic]os.File_Info, context.temp_allocator)
 	for mf in entries {
 		if mf.type != .Directory || strings.has_prefix(mf.name, "_") || strings.has_prefix(mf.name, ".") do continue
-		if os.exists(tjoin({mf.fullpath, "mod.lua"})) do append(&out, mf)
+		if files || os.exists(tjoin({mf.fullpath, "mod.lua"})) do append(&out, mf)
 	}
 	return out[:]
 }
@@ -150,7 +152,7 @@ mods_in_folder :: proc(dir: string) -> []os.File_Info {
 mods_count :: proc(g: ^Game) -> (on, total: int) {
 	for gdir in mods_game_folders(g) {
 		off, _ := mods_state_load(mods_state_path(g, gdir))
-		for mf in mods_in_folder(gdir) {
+		for mf in mods_in_folder(gdir, platform_external(g.platform)) {
 			total += 1
 			if !mods_name_in(off[:], mf.name) do on += 1
 		}
@@ -1076,6 +1078,7 @@ mod_entry_load :: proc(fi: int, plat: string, game_dir: string, mf: os.File_Info
 		}
 	}
 	if strings.builder_len(desc) == 0 do mod_lua_header(tjoin({mf.fullpath, "mod.lua"}), &desc)
+	if strings.builder_len(desc) == 0 do mod_files_summary(mf.fullpath, &desc)
 	e := Mod_Entry {
 		folder  = fi,
 		name    = strings.clone(mf.name),
@@ -1096,6 +1099,19 @@ mod_entry_load :: proc(fi: int, plat: string, game_dir: string, mf: os.File_Info
 		}
 	}
 	return e
+}
+
+// A file mod's description when it has no mod.ini one: what it changes, from its folders.
+mod_files_summary :: proc(dir: string, b: ^strings.Builder) {
+	PARTS :: [?][2]string{{"romfs", "game files (romfs)"}, {"romfs_ext", "extra game files (romfs_ext)"}, {"exefs", "code patches (exefs)"}, {"cheats", "cheats"}}
+	n := 0
+	for part in PARTS {
+		if !os.is_dir(tjoin({dir, part[0]})) do continue
+		strings.write_string(b, n == 0 ? "Changes " : ", ")
+		strings.write_string(b, part[1])
+		n += 1
+	}
+	if n > 0 do strings.write_string(b, ". The emulator loads it when the game starts.")
 }
 
 // presets.ini of a <Game> folder: [Name] sections listing mod folder names (+ description=).
@@ -1161,7 +1177,7 @@ mods_menu_open :: proc(g: ^Game, from_menu := true) {
 		path := mods_state_path(g, gdir)
 		off, preset := mods_state_load(path)
 		append(&mods_menu.folders, Mod_Folder{dir = strings.clone(gdir), state = strings.clone(path), preset = strings.clone(preset)})
-		for mf in mods_in_folder(gdir) do append(&mods_menu.list, mod_entry_load(fi, plat, gdir, mf, mods_name_in(off[:], mf.name)))
+		for mf in mods_in_folder(gdir, platform_external(g.platform)) do append(&mods_menu.list, mod_entry_load(fi, plat, gdir, mf, mods_name_in(off[:], mf.name)))
 		mods_presets_load(fi, gdir)
 	}
 	mods_menu.open = true

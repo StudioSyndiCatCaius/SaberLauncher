@@ -1,5 +1,6 @@
 package saber
 
+import "core:c"
 import "core:fmt"
 import "core:hash"
 import "core:os"
@@ -180,6 +181,7 @@ resolve_launch_exe :: proc(g: ^Game) -> (path: string, ok: bool) {
 }
 
 game_launch :: proc(g: ^Game) -> (ok: bool, err: string) {
+	if platform_external(g.platform) do return ext_emu_play(g)
 	if g.platform != .None {
 		if g.gdrom do return retro_play(g) // only explains why it can't play
 		splash_begin(g)
@@ -223,6 +225,91 @@ game_launch :: proc(g: ^Game) -> (ok: bool, err: string) {
 	return true, ""
 }
 
+// ======== external emulators ========
+
+// Platforms with no libretro core (platform_external) are played by a separate emulator app,
+// run like a PC game (run_session: Saber hides, Home opens the pause overlay, playtime counts).
+// The emulator is an ordinary app in APP\apps: the default exe is found in APP\apps\<dir>\ (e.g.
+// APP\apps\Eden\eden.exe), or as the exe of any installed app (APPS .toml / store install).
+// APP/emulators.ini overrides the defaults per platform (key prefix = RETRO_PLATFORM_DIR):
+//   switch.exe=D:\Emulators\Eden\eden.exe   (absolute, or relative to APP / APP\apps)
+//   switch.args=-f -g "{rom}"               ({rom} = the game's file)
+
+Ext_Emu :: struct {
+	name: string, // shown in messages
+	exe:  string, // default exe file name
+	dir:  string, // default folder under APP\apps
+	args: string, // default arguments; {rom} = the game's file
+}
+
+EXT_EMU_DEFAULT := #partial [Retro_Platform]Ext_Emu {
+	.SWITCH = {"Eden", "eden.exe", "Eden", `-f -g "{rom}"`}, // -f fullscreen, -g game
+}
+
+// The emulator exe for a platform and its argument template (temp).
+ext_emu_resolve :: proc(p: Retro_Platform) -> (exe: string, args: string, ok: bool) {
+	def := EXT_EMU_DEFAULT[p]
+	plat := RETRO_PLATFORM_DIR[p]
+	args = def.args
+	exe_key: string
+	if data, err := os.read_entire_file(tjoin({app.exe_dir, "emulators.ini"}), context.temp_allocator); err == nil {
+		text := string(data)
+		if v, found := ini_get(text, fmt.tprintf("%s.exe", plat)); found do exe_key = strings.trim_space(v)
+		if v, found := ini_get(text, fmt.tprintf("%s.args", plat)); found && strings.trim_space(v) != "" do args = strings.trim_space(v)
+	}
+	if exe_key != "" {
+		exe, ok = resolve_exe(exe_key, {app.exe_dir, app.apps_dir})
+		return exe, args, ok
+	}
+	if def.exe == "" do return "", args, false
+	if exe, ok = resolve_exe(def.exe, {tjoin({app.apps_dir, def.dir}), tjoin({app.apps_dir, plat}), app.apps_dir}); ok do return exe, args, true
+	for &a in app.shell_apps {
+		if path, found := resolve_app_exe(&a); found && eq_fold(filepath.base(path), def.exe) do return path, args, true
+	}
+	return "", args, false
+}
+
+// Plays an external-emulator game; blocks like a PC game session.
+ext_emu_play :: proc(g: ^Game) -> (ok: bool, err: string) {
+	def := EXT_EMU_DEFAULT[g.platform]
+	emu_name := def.name != "" ? def.name : "an emulator"
+	rom := g.rom_path
+	if rom == "" do return false, fmt.tprintf("%s has no rom= file", g.title)
+	if !os.exists(rom) do return false, fmt.tprintf("Couldn't find %s", rom)
+	exe, args, found := ext_emu_resolve(g.platform)
+	if !found {
+		plat := RETRO_PLATFORM_DIR[g.platform]
+		if def.exe != "" do return false, fmt.tprintf("%s needs %s: put %s in APP\\apps\\%s, or set %s.exe= in APP\\emulators.ini", RETRO_PLATFORM_NAME[g.platform], emu_name, def.exe, def.dir, plat)
+		return false, fmt.tprintf("No emulator for %s: set %s.exe= in APP\\emulators.ini", RETRO_PLATFORM_NAME[g.platform], plat)
+	}
+	arg_line, _ := strings.replace_all(args, "{rom}", rom, context.temp_allocator)
+	if strings.trim_space(arg_line) == "" do arg_line = fmt.tprintf("\"%s\"", rom)
+	cmd := strings.clone(exe_command(exe, arg_line))
+	defer delete(cmd)
+	exe_heap := strings.clone(exe)
+	defer delete(exe_heap)
+	exe = exe_heap
+
+	// the emulator's app.lua (if any): preconfig for this game, in-app actions in the overlay
+	app_script_begin(exe, "", g)
+	defer app_script_end()
+	splash_begin(g)
+	pi, created := spawn_process("", cmd, filepath.dir(exe))
+	if !created {
+		splash_end()
+		return false, fmt.tprintf("Failed to start %s", filepath.base(exe))
+	}
+	elapsed, _ := run_session(pi, .Game, g.title, filepath.base(exe))
+
+	g.playtime_seconds += max(elapsed, 0)
+	today := today_iso()
+	if g.date_first == "" do g.date_first = strings.clone(today)
+	delete(g.date_last)
+	g.date_last = strings.clone(today)
+	if g.records_path != "" do game_save_records(g) // library installs; drive ROMs keep it for this run
+	return true, ""
+}
+
 game_save_records :: proc(g: ^Game) {
 	_ = os.write_entire_file(g.records_path, fmt.tprintf("[records]\n\ndate_first_played=\"%s\"\ndate_last_played=\"%s\"\nplaytime_seconds=%d\n",
 		g.date_first, g.date_last, g.playtime_seconds))
@@ -260,7 +347,8 @@ scan_library :: proc(out: ^[dynamic]Game, games_dir: string) {
 }
 
 // APP/games_roms/: one folder per platform holding installed discs (<game>/_Saber/saber.ini
-// with rom=, see install.odin) and loose ROMs / disc images copied as-is.
+// with rom=, see install.odin) and loose ROMs / disc images copied as-is, also one folder down
+// (<platform>/<game>/<rom>).
 scan_library_roms :: proc(out: ^[dynamic]Game, roms_dir: string) {
 	fis, ok := list_dir(roms_dir)
 	if !ok do return
@@ -271,6 +359,13 @@ scan_library_roms :: proc(out: ^[dynamic]Game, roms_dir: string) {
 		if fi.type != .Directory || strings.has_suffix(fi.name, INSTALL_PART) do continue
 		scan_children(out, fi.fullpath, "Library", false)
 		scan_rom_dir(out, fi.fullpath, "Library", &found)
+		// plain game folders (no _Saber): a game kept with its files, e.g. a Switch game + update / DLC
+		subs, _ := list_dir(fi.fullpath)
+		for sub in subs {
+			if sub.type != .Directory || sub.name == "_Saber" || strings.has_suffix(sub.name, INSTALL_PART) do continue
+			if os.exists(tjoin({sub.fullpath, "_Saber"})) do continue // an installed game: scan_children's
+			scan_rom_dir(out, sub.fullpath, "Library", &found)
+		}
 	}
 	for k in first ..< len(out) do out[k].from_drive = false
 	sort_games_by_title(out[first:])
@@ -356,6 +451,7 @@ rom_platform :: proc(ext: string) -> (Retro_Platform, bool) {
 	case ".nds":                 return .NDS, true
 	case ".pce":                 return .PCE, true
 	case ".a26":                 return .A2600, true
+	case ".nsp", ".xci", ".nro":  return .SWITCH, true
 	}
 	return .None, false
 }
@@ -435,9 +531,32 @@ scan_rom_dir :: proc(out: ^[dynamic]Game, dir, label: string, found: ^int) {
 		platform, ok := rom_platform(ext)
 		if !ok do continue
 		if ext == ".md" && !md_has_sega_header(fi.fullpath) do continue // README.md etc.
-		append(out, rom_game(fi, label, platform))
+		serial := platform == .SWITCH ? switch_title_id(fi.name) : ""
+		if switch_addon_id(serial) do continue // an update / DLC beside its game: the emulator's (retro.md)
+		append(out, rom_game(fi, label, platform, serial, hash = !platform_external(platform))) // multi-GB images: name only
 		found^ += 1
 	}
+}
+
+// "[0100ABCD12340000]" in a Switch dump's file name (the usual scene naming): its title ID, the
+// game's serial for plugins (temp; "" when absent).
+switch_title_id :: proc(name: string) -> string {
+	for i := 0; i + 18 <= len(name); i += 1 {
+		if name[i] != '[' || name[i + 17] != ']' do continue
+		id := name[i + 1:i + 17]
+		hex := true
+		for c in transmute([]u8)id do if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) do hex = false
+		if hex do return ascii_upper(id, context.temp_allocator)
+	}
+	return ""
+}
+
+// A Switch title ID that is not a game: updates are the game's ID + 0x800, DLC the game's ID +
+// 0x1000 + n, so a game's ID has its low 13 bits clear.
+switch_addon_id :: proc(id: string) -> bool {
+	if len(id) != 16 do return false
+	v, ok := strconv.parse_u64_of_base(id, 16)
+	return ok && v & 0x1FFF != 0
 }
 
 // GameCube / Wii images, played by Dolphin. .iso is shared with PS2 / PSP and .ciso with
@@ -1076,6 +1195,11 @@ shell_app_launch :: proc(a: ^Shell_App) -> (ok: bool, detached: bool, err: strin
 		return false, false, fmt.tprintf("Missing exe: %s", a.exe)
 	}
 
+	// own copies: preconfig and the session free the temp allocator
+	exe_path = strings.clone(exe_path)
+	defer delete(exe_path)
+	app_script_begin(exe_path, a.dir)
+	defer app_script_end()
 	cmd := exe_command(exe_path, strings.trim_space(a.args))
 	pi, created := spawn_process(exe_path, cmd, filepath.dir(exe_path))
 	if !created do return false, false, fmt.tprintf("Could not launch %s", a.title)
@@ -1175,6 +1299,7 @@ draw_apps :: proc(w, h: f32) {
 
 App_Menu_Row :: enum {
 	Open,
+	Settings, // the app script's `actions` (only when it has some)
 	Autostart,
 	Delete,
 	Uninstall,
@@ -1190,6 +1315,9 @@ app_menu: struct {
 	armed:    bool,   // Delete / Uninstall pressed once (the selected row)
 	program:  bool,   // app_delete_plan, read once on open: Saber installed its folder
 	uninst:   bool,   // ... and it has an uninstaller
+	settings: bool,   // its app.lua has `actions` (app_script.actions, collected on open)
+	sub:      bool,   // showing those actions
+	main_sel: int,    // the main list's row while sub is open
 }
 
 app_menu_open :: proc(i: int) {
@@ -1200,6 +1328,13 @@ app_menu_open :: proc(i: int) {
 	app_menu.open = true
 	plan := app_delete_plan(app.shell_apps[i].toml_file)
 	app_menu.program, app_menu.uninst = plan.program != "", plan.program != "" && plan.uninstall != ""
+	app_menu.sub = false
+	app_menu.settings = false
+	a := &app.shell_apps[i]
+	exe, _ := resolve_app_exe(a)
+	if path := app_script_find(exe, a.dir); path != "" && app_script_load(path, exe) != nil {
+		app_menu.settings = app_script_collect("actions") > 0
+	}
 	sfx_click()
 }
 
@@ -1209,15 +1344,52 @@ app_menu_index :: proc() -> int {
 }
 
 app_menu_rows :: proc() -> []App_Menu_Row {
-	@(static) all := [?]App_Menu_Row{.Open, .Autostart, .Delete, .Uninstall, .Close}
-	@(static) no_uninst := [?]App_Menu_Row{.Open, .Autostart, .Delete, .Close}
-	return app_menu.uninst ? all[:] : no_uninst[:]
+	rows := make([dynamic]App_Menu_Row, context.temp_allocator)
+	append(&rows, App_Menu_Row.Open)
+	if app_menu.settings do append(&rows, App_Menu_Row.Settings)
+	append(&rows, App_Menu_Row.Autostart, App_Menu_Row.Delete)
+	if app_menu.uninst do append(&rows, App_Menu_Row.Uninstall)
+	append(&rows, App_Menu_Row.Close)
+	return rows[:]
+}
+
+// The Settings submenu: the script's actions, then Back.
+app_menu_sub_input :: proc() {
+	n := len(app_script.actions) + 1
+	app_menu.sel = clamp(app_menu.sel, 0, n - 1)
+	nav_list(&app_menu.sel, n)
+	if input.cancel || input.action || input.power {
+		app_menu_sub_close()
+		return
+	}
+	if input.confirm do app_menu_sub_choose(app_menu.sel)
+}
+
+app_menu_sub_choose :: proc(k: int) {
+	if k >= len(app_script.actions) {
+		app_menu_sub_close()
+		return
+	}
+	sfx_click()
+	if msg := app_script_run(k); msg != "" do set_status("%s", msg)
+	app_script_collect("actions") // rows may name the new state
+	app_menu.sel = clamp(k, 0, len(app_script.actions))
+}
+
+app_menu_sub_close :: proc() {
+	app_menu.sub = false
+	app_menu.sel = app_menu.main_sel
+	sfx_back()
 }
 
 app_menu_input :: proc() {
 	i := app_menu_index()
 	if i < 0 {
 		app_menu.open = false
+		return
+	}
+	if app_menu.sub {
+		app_menu_sub_input()
 		return
 	}
 	rows := app_menu_rows()
@@ -1237,6 +1409,11 @@ app_menu_choose :: proc(i: int, row: App_Menu_Row) {
 	case .Open:
 		app_menu.open = false
 		app.pending_open = [2]int{int(Screen.Apps), i}
+	case .Settings:
+		app_menu.main_sel = app_menu.sel
+		app_menu.sub = true
+		app_menu.sel = 0
+		sfx_click()
 	case .Autostart: toggle_autostart_app(a)
 	case .Delete, .Uninstall:
 		if !confirm_twice(&app_menu.armed) do return
@@ -1251,10 +1428,20 @@ app_menu_choose :: proc(i: int, row: App_Menu_Row) {
 	}
 }
 
+APP_MENU_ICONS := [App_Menu_Row]Menu_Icon {
+	.Open      = .Play,
+	.Settings  = .Settings,
+	.Autostart = .Star,
+	.Delete    = .Delete,
+	.Uninstall = .Delete,
+	.Close     = .Close,
+}
+
 app_menu_label :: proc(a: ^Shell_App, row: App_Menu_Row, selected: bool) -> string {
 	armed := app_menu.armed && selected
 	switch row {
 	case .Open:      return "Open"
+	case .Settings:  return fmt.tprintf("%s Settings", app_script.name)
 	case .Autostart: return app_is_autostart(a) ? "Don't Autostart" : "Autostart at Sign-in"
 	case .Delete:
 		if !armed do return "Delete"
@@ -1273,20 +1460,300 @@ draw_app_menu :: proc(w, h: f32) {
 		return
 	}
 	a := &app.shell_apps[i]
+	if app_menu.sub {
+		n := len(app_script.actions) + 1
+		app_menu.sel = clamp(app_menu.sel, 0, n - 1)
+		labels := make([]string, n, context.temp_allocator)
+		icons := make([]Menu_Icon, n, context.temp_allocator)
+		for act, k in app_script.actions {
+			labels[k] = act.name
+			icons[k] = .Mods
+		}
+		labels[n - 1] = "Back"
+		icons[n - 1] = .Close
+		if clicked := draw_modal_menu(fmt.tprintf("%s Settings", app_script.name), "Applied the next time it starts", labels, app_menu.sel, app_menu.t, w, h, app_menu.open, icons = icons); clicked >= 0 {
+			app_menu.sel = clicked
+			app_menu_sub_choose(clicked)
+		}
+		return
+	}
 	rows := app_menu_rows()
 	app_menu.sel = clamp(app_menu.sel, 0, len(rows) - 1)
 	labels := make([]string, len(rows), context.temp_allocator)
-	for row, k in rows do labels[k] = app_menu_label(a, row, k == app_menu.sel)
+	icons := make([]Menu_Icon, len(rows), context.temp_allocator)
+	for row, k in rows {
+		labels[k] = app_menu_label(a, row, k == app_menu.sel)
+		icons[k] = APP_MENU_ICONS[row]
+	}
 	sub := "Delete removes the card; the program itself stays installed"
 	switch {
 	case app_menu.uninst:  sub = "Delete: just Saber's copy  ·  Uninstall: also runs its uninstaller"
 	case app_menu.program: sub = "Installed by Saber: Delete removes its folder too"
 	}
-	if clicked := draw_modal_menu(a.title, sub, labels, app_menu.sel, app_menu.t, w, h, app_menu.open); clicked >= 0 {
+	if clicked := draw_modal_menu(a.title, sub, labels, app_menu.sel, app_menu.t, w, h, app_menu.open, icons = icons); clicked >= 0 {
 		if clicked != app_menu.sel do app_menu.armed = false
 		app_menu.sel = clicked
 		app_menu_choose(i, rows[clicked])
 	}
+}
+
+// ======== app scripts ========
+
+// An app may come with a Lua script: app.lua in its folder (APP/apps/<Folder>/app.lua; the store keeps
+// the recipe there on install, hand-made apps add their own). Besides the store fields it may return:
+//
+//   preconfig      = function(ctx) end   -- before every start (opened from APPS, or as a game's emulator)
+//                                         -- ctx = { exe, exe_dir, rom, platform, title, serial }; the game
+//                                         -- fields only when it plays one (ext_emu_play)
+//   actions        = { { name=, description=, Do=function() return "status" end }, ... }
+//                                         -- out of app: "<name> Settings" in the APPS actions menu
+//   in_app_actions = { ... }              -- while it runs: "<name> Options" in the Home-button overlay
+//                                         -- (Send_Keys presses keys in the app once the overlay closes)
+//   freeze_in_overlay = true | function() return bool end
+//                                         -- suspend the app's processes while the overlay is open
+//                                         -- (nothing runs, no pad / key input reaches it)
+//
+// Either list may be a function returning the list, asked each time its menu opens, so rows can show
+// state ("Console Mode: Docked"). The script gets the full plugin API (lua_saber_state) plus APP_EXE
+// (the resolved exe, "" = unknown); PLUGIN_DIR = its folder, SAVE_DIR = APP/savedata/apps/<Folder>/.
+// Calls run under the Lua watchdog. One state at a time: launches and the APPS menu load it fresh
+// (edits apply without a restart); the overlay keeps the one preconfig ran in.
+
+App_Script_Action :: struct {
+	ref:  c.int, // Do, in the state's registry
+	name: string,
+}
+
+app_script: struct {
+	path:       string, // loaded script (heap), "" = none
+	name:       string, // its `name` (heap)
+	L:          ^lua_State,
+	actions:    [dynamic]App_Script_Action, // the last collected list
+	live:       string,                     // script of the running session (heap), "" = none
+	live_exe:   string,                     // its exe (heap)
+	in_overlay: bool,                       // an in-app action runs: Send_Keys queues
+	keys:       [dynamic]string,            // queued Send_Keys (heap)
+}
+
+// app.lua of an app: in its .toml's folder (unless that's APP/apps itself), else the nearest folder above
+// the exe that is inside APP/apps (APP/apps/Eden/eden.exe, APP/apps/Eden/app/eden.exe). Temp; "" = none.
+app_script_find :: proc(exe, toml_dir: string) -> string {
+	key :: proc(p: string) -> string {
+		s, _ := strings.replace_all(ascii_lower(p, context.temp_allocator), "/", "\\", context.temp_allocator)
+		return strings.trim_right(s, "\\")
+	}
+	apps := key(app.apps_dir)
+	if toml_dir != "" && key(toml_dir) != apps {
+		if p := tjoin({toml_dir, "app.lua"}); os.exists(p) do return p
+	}
+	if exe == "" do return ""
+	dir := filepath.dir(exe)
+	for i := 0; i < 8; i += 1 {
+		k := key(dir)
+		if !strings.has_prefix(k, apps) || len(k) <= len(apps) || k[len(apps)] != '\\' do break
+		if p := tjoin({dir, "app.lua"}); os.exists(p) do return p
+		parent := filepath.dir(dir)
+		if parent == dir do break
+		dir = parent
+	}
+	return ""
+}
+
+app_script_actions_clear :: proc() {
+	for a in app_script.actions {
+		if app_script.L != nil do luaL_unref(app_script.L, LUA_REGISTRYINDEX, a.ref)
+		delete(a.name)
+	}
+	clear(&app_script.actions)
+}
+
+app_script_close :: proc() {
+	app_script_actions_clear()
+	if app_script.L != nil {
+		lua_state_forget(app_script.L)
+		lua_close(app_script.L)
+		app_script.L = nil
+	}
+	delete(app_script.path)
+	delete(app_script.name)
+	app_script.path, app_script.name = "", ""
+}
+
+// The script's state (nil = none / it failed, logged). `fresh` reloads it even if it's the loaded one.
+app_script_load :: proc(path, exe: string, fresh := true) -> ^lua_State {
+	if path == "" do return nil
+	if !fresh && app_script.L != nil && app_script.path == path do return app_script.L
+	path, exe := strings.clone(path, context.temp_allocator), strings.clone(exe, context.temp_allocator)
+	app_script_close()
+	L, err := lua_saber_state(path, filepath.dir(path), save_kind = "apps")
+	if L == nil {
+		plugin_logf("app script %s: %s", path, err)
+		set_status("%s: %s", filepath.base(filepath.dir(path)), err)
+		return nil
+	}
+	lua_watch_install(L)
+	lua_setglobal(L, "APP")
+	lua_set_global_string(L, "APP_EXE", exe)
+	lua_getglobal(L, "APP")
+	app_script.name = strings.clone(lua_field_string(L, -1, "name"))
+	lua_pop(L, 1)
+	if app_script.name == "" do app_script.name = strings.clone(filepath.base(filepath.dir(path)))
+	app_script.path = strings.clone(path)
+	app_script.L = L
+	return L
+}
+
+// pcall under the watchdog; errors are logged (and returned).
+app_script_pcall :: proc(L: ^lua_State, nargs, nresults: c.int, what: string) -> (ok: bool, err: string) {
+	lua_watch_begin(L, always = true)
+	ok = lua_pcall(L, nargs, nresults, 0) == LUA_OK
+	lua_watch_end()
+	if !ok {
+		err = strings.clone(lua_string(L, -1), context.temp_allocator)
+		plugin_logf("app %s: %s: %s", app_script.name, what, err)
+		lua_pop(L, 1)
+	}
+	return
+}
+
+// Before an app starts: loads its script (if any), runs preconfig and remembers it for the overlay.
+// `g` = the game it is about to play (external emulators), nil = opened on its own.
+app_script_begin :: proc(exe, toml_dir: string, g: ^Game = nil) {
+	app_script_end()
+	path := app_script_find(exe, toml_dir)
+	if path == "" do return
+	L := app_script_load(path, exe)
+	if L == nil do return
+	app_script.live = strings.clone(path)
+	app_script.live_exe = strings.clone(exe)
+	top := lua_gettop(L)
+	defer lua_settop(L, top)
+	lua_getglobal(L, "APP")
+	if lua_getfield(L, -1, "preconfig") != LUA_TFUNCTION do return
+	lua_createtable(L, 0, 6)
+	push_field(L, "exe", exe)
+	push_field(L, "exe_dir", filepath.dir(exe))
+	if g != nil {
+		push_field(L, "rom", g.rom_path)
+		push_field(L, "platform", RETRO_PLATFORM_DIR[g.platform])
+		push_field(L, "title", g.title)
+		push_field(L, "serial", g.disc_serial)
+		ext_emu_push_mods(L, g)
+	}
+	if ok, err := app_script_pcall(L, 1, 0, "preconfig"); !ok do set_status("%s setup failed: %s", app_script.name, err)
+}
+
+// ctx.mods for an emulator's preconfig: every file mod Saber's Mods menu has for the game,
+// {name, dir (absolute folder), on}, so the script can hand the "on" ones to the emulator (Eden: links
+// in its load folder) and take the "off" ones back. Left out when the game has no mods folder.
+ext_emu_push_mods :: proc(L: ^lua_State, g: ^Game) {
+	folders := mods_game_folders(g)
+	if len(folders) == 0 do return
+	lua_createtable(L, 0, 0)
+	n: i64 = 0
+	for gdir in folders {
+		off, _ := mods_state_load(mods_state_path(g, gdir))
+		for mf in mods_in_folder(gdir, true) {
+			full, _ := filepath.abs(mf.fullpath, context.temp_allocator)
+			full, _ = strings.replace_all(full, "/", "\\", context.temp_allocator)
+			lua_createtable(L, 0, 3)
+			push_field(L, "name", mf.name)
+			push_field(L, "dir", full)
+			lua_pushboolean(L, mods_name_in(off[:], mf.name) ? 0 : 1)
+			lua_setfield(L, -2, "on")
+			n += 1
+			lua_rawseti(L, -2, n)
+		}
+	}
+	lua_setfield(L, -2, "mods")
+}
+
+// After the session: drops the overlay's script.
+app_script_end :: proc() {
+	delete(app_script.live)
+	delete(app_script.live_exe)
+	app_script.live, app_script.live_exe = "", ""
+	app_script_close()
+	for k in app_script.keys do delete(k)
+	clear(&app_script.keys)
+}
+
+// Fills app_script.actions from APP[field] (a list, or a function returning one). Count of actions.
+app_script_collect :: proc(field: cstring) -> int {
+	app_script_actions_clear()
+	L := app_script.L
+	if L == nil do return 0
+	top := lua_gettop(L)
+	defer lua_settop(L, top)
+	lua_getglobal(L, "APP")
+	t := lua_getfield(L, -1, field)
+	if t == LUA_TFUNCTION {
+		if ok, _ := app_script_pcall(L, 0, 1, string(field)); !ok do return 0
+	}
+	if lua_type(L, -1) != LUA_TTABLE do return 0
+	list := lua_gettop(L)
+	for i in 1 ..= i64(lua_rawlen(L, list)) {
+		lua_rawgeti(L, list, i)
+		if lua_type(L, -1) == LUA_TTABLE {
+			name := lua_field_string(L, -1, "name")
+			if name != "" && lua_getfield(L, -1, "Do") == LUA_TFUNCTION {
+				ref := luaL_ref(L, LUA_REGISTRYINDEX) // pops Do
+				append(&app_script.actions, App_Script_Action{ref = ref, name = strings.clone(name)})
+			} else {
+				lua_pop(L, 1)
+			}
+		}
+		lua_pop(L, 1)
+	}
+	return len(app_script.actions)
+}
+
+// Runs a collected action; its status message ("" = nothing to say).
+app_script_run :: proc(i: int) -> string {
+	L := app_script.L
+	if L == nil || i < 0 || i >= len(app_script.actions) do return ""
+	a := app_script.actions[i]
+	top := lua_gettop(L)
+	defer lua_settop(L, top)
+	lua_rawgeti(L, LUA_REGISTRYINDEX, i64(a.ref))
+	ok, err := app_script_pcall(L, 0, 1, a.name)
+	if !ok do return fmt.tprintf("%s failed: %s", a.name, err)
+	if lua_type(L, -1) == LUA_TSTRING do return strings.clone(lua_string(L, -1), context.temp_allocator)
+	return ""
+}
+
+// The running session's in-app actions, from the overlay: loads the live script (kept from preconfig).
+app_script_live_actions :: proc() -> int {
+	if app_script.live == "" do return 0
+	if app_script_load(app_script.live, app_script.live_exe, fresh = false) == nil do return 0
+	return app_script_collect("in_app_actions")
+}
+
+// A yes / no field of the running session's script (a boolean, or a function returning one), read
+// from the live state; false when there is no script or it fails.
+app_script_live_flag :: proc(field: cstring) -> bool {
+	if app_script.live == "" do return false
+	L := app_script_load(app_script.live, app_script.live_exe, fresh = false)
+	if L == nil do return false
+	top := lua_gettop(L)
+	defer lua_settop(L, top)
+	lua_getglobal(L, "APP")
+	if lua_getfield(L, -1, field) == LUA_TFUNCTION {
+		if ok, _ := app_script_pcall(L, 0, 1, string(field)); !ok do return false
+	}
+	return lua_type(L, -1) == LUA_TBOOLEAN && lua_toboolean(L, -1) != 0
+}
+
+// Presses the keys queued by an in-app action (the app has the focus again).
+app_script_press_keys :: proc() {
+	if len(app_script.keys) == 0 do return
+	sleep_ms(120) // let the app take the focus before the keys arrive
+	for k in app_script.keys {
+		if !send_keys(k) do plugin_logf("app %s: Send_Keys: unknown keys \"%s\"", app_script.name, k)
+		delete(k)
+		sleep_ms(40)
+	}
+	clear(&app_script.keys)
 }
 
 // ======== movies ========
@@ -1636,17 +2103,41 @@ guide_pressed :: proc(poll := true) -> bool {
 Pause_Choice :: enum {
 	Resume,
 	Home,
+	Options, // the app script's in_app_actions (only when it has some)
 	Quit,
 }
 
-pause_labels :: proc(s: ^Session) -> [3]string {
-	quit := "Quit Game"
-	if s.kind == .App {
-		quit = "Close App"
-	} else if s.kind == .Movie {
-		quit = "Stop Movie"
+PAUSE_CHOICE_ICONS := [Pause_Choice]Menu_Icon {
+	.Resume  = .Play,
+	.Home    = .Home,
+	.Options = .Settings,
+	.Quit    = .Power,
+}
+
+pause_label :: proc(s: ^Session, c: Pause_Choice) -> string {
+	switch c {
+	case .Resume:  return "Resume"
+	case .Home:    return "Return to Saber"
+	case .Options: return fmt.tprintf("%s Options", app_script.name)
+	case .Quit:
+		if s.kind == .App do return "Close App"
+		if s.kind == .Movie do return "Stop Movie"
+		return "Quit Game"
 	}
-	return {"Resume", "Return to Saber", quit}
+	return ""
+}
+
+// The overlay's state besides app.pause_sel / pause_t.
+pause: struct {
+	rows:     [dynamic]Pause_Choice,
+	sub:      bool, // showing the in-app actions
+	main_sel: int,  // the main list's row while sub is open
+	note:     [256]u8,
+	note_len: int,  // last action's status, shown as the subtitle
+}
+
+pause_set_note :: proc(msg: string) {
+	pause.note_len = len(fmt.bprint(pause.note[:], msg))
 }
 
 // Shows Saber on top of the running program. Returns true when the session should end.
@@ -1658,10 +2149,31 @@ pause_menu :: proc(s: ^Session) -> bool {
 		rl.UnloadTexture(shot)
 	}
 
+	// freeze_in_overlay: the program is suspended while the menu is up (no frames, no input reaches
+	// it). `frozen` keeps the processes that were suspended, so exactly those are resumed.
+	frozen: Session
+	if app_script_live_flag("freeze_in_overlay") {
+		session_refresh_pids(s)
+		frozen = s^
+		session_freeze(&frozen, true)
+	}
+	thaw :: proc(f: ^Session) {
+		if f.pid_count == 0 do return
+		session_freeze(f, false)
+		f.pid_count = 0
+	}
+	defer thaw(&frozen)
+
 	show_window_on_top(true)
 	sfx_click()
 	app.pause_sel = 0
 	app.pause_t = 0
+	pause.sub = false
+	pause.note_len = 0
+	clear(&pause.rows)
+	append(&pause.rows, Pause_Choice.Resume, Pause_Choice.Home)
+	if app_script_live_actions() > 0 do append(&pause.rows, Pause_Choice.Options)
+	append(&pause.rows, Pause_Choice.Quit)
 	closing_at: f64 = 0
 	done := false
 	end_session := false
@@ -1678,24 +2190,61 @@ pause_menu :: proc(s: ^Session) -> bool {
 				session_kill(s)
 				done, end_session = true, true
 			}
+		} else if pause.sub {
+			// in-app actions + Back
+			n := len(app_script.actions) + 1
+			nav_list(&app.pause_sel, n)
+			if input.cancel || input.power {
+				pause.sub = false
+				app.pause_sel = pause.main_sel
+				sfx_back()
+			} else if guide_pressed(false) {
+				done = true
+			} else if input.confirm {
+				if app.pause_sel >= len(app_script.actions) {
+					pause.sub = false
+					app.pause_sel = pause.main_sel
+					sfx_back()
+				} else {
+					sfx_click()
+					app_script.in_overlay = true
+					msg := app_script_run(app.pause_sel)
+					app_script.in_overlay = false
+					pause_set_note(msg)
+					if len(app_script.keys) > 0 {
+						done = true // the keys go to the app: back to it
+					} else {
+						sel := app.pause_sel
+						app_script_collect("in_app_actions") // rows may name the new state
+						app.pause_sel = clamp(sel, 0, len(app_script.actions))
+					}
+				}
+			}
 		} else {
 			if !proc_alive(s.handle) {
 				session_refresh_pids(s)
 				if s.pid_count == 0 do done, end_session = true, true
 			}
-			nav_list(&app.pause_sel, len(Pause_Choice))
+			nav_list(&app.pause_sel, len(pause.rows))
 			if guide_pressed(false) || input.cancel || input.power {
-				app.pause_sel = int(Pause_Choice.Resume)
+				app.pause_sel = 0 // Resume
 				input.confirm = true
 			}
 			if input.confirm {
-				switch Pause_Choice(app.pause_sel) {
+				switch pause.rows[clamp(app.pause_sel, 0, len(pause.rows) - 1)] {
 				case .Resume: done = true
 				case .Home:
 					s.detached = true
 					done, end_session = true, true
+				case .Options:
+					pause.main_sel = app.pause_sel
+					pause.sub = true
+					app.pause_sel = 0
+					pause.note_len = 0
+					sfx_click()
 				case .Quit:
 					sfx_back()
+					thaw(&frozen) // a frozen program can't answer WM_CLOSE
 					session_refresh_pids(s)
 					session_close(s)
 					closing_at = now
@@ -1711,9 +2260,14 @@ pause_menu :: proc(s: ^Session) -> bool {
 		free_all(context.temp_allocator)
 	}
 
+	thaw(&frozen) // before the program gets the focus / queued keys back
 	if !end_session {
 		hide_for_child()
 		force_foreground(target)
+		app_script_press_keys()
+	} else {
+		for k in app_script.keys do delete(k)
+		clear(&app_script.keys)
 	}
 	return end_session
 }
@@ -1723,14 +2277,32 @@ draw_pause_overlay :: proc(s: ^Session, shot: rl.Texture2D, has_shot: bool, w, h
 	rl.ClearBackground(COL_BG)
 	if has_shot do draw_texture_cover(shot, {0, 0, w, h})
 	dim_screen(w, h, 150 * app.pause_t)
-	labels := pause_labels(s)
+	n := pause.sub ? len(app_script.actions) + 1 : len(pause.rows)
+	labels := make([]string, n, context.temp_allocator)
+	icons := make([]Menu_Icon, n, context.temp_allocator)
+	title := s.title
 	sub := fmt.tprintf("%s  ·  %s", format_playtime(int(rl.GetTime() - s.started)), clock_label())
+	if pause.sub {
+		title = fmt.tprintf("%s Options", app_script.name)
+		for a, i in app_script.actions {
+			labels[i] = a.name
+			icons[i] = .Mods
+		}
+		labels[n - 1] = "Back"
+		icons[n - 1] = .Close
+	} else {
+		for c, i in pause.rows {
+			labels[i] = pause_label(s, c)
+			icons[i] = PAUSE_CHOICE_ICONS[c]
+		}
+	}
+	if pause.note_len > 0 do sub = string(pause.note[:pause.note_len])
 	if closing do sub = "Closing…"
-	if clicked := draw_modal_menu(s.title, sub, labels[:], app.pause_sel, app.pause_t, w, h, !closing); clicked >= 0 {
+	if clicked := draw_modal_menu(title, sub, labels, app.pause_sel, app.pause_t, w, h, !closing, icons = icons); clicked >= 0 {
 		app.pause_sel = clicked
 		input.confirm = true // handled next frame through the same path as the pad
 	}
-	draw_hints(w, h, []Hint{{"A", "Select"}, {"B", "Resume"}})
+	draw_hints(w, h, []Hint{{"A", "Select"}, {"B", pause.sub ? "Back" : "Resume"}})
 }
 
 // ======== disc numbers ========

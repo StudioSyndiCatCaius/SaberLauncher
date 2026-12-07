@@ -26,12 +26,18 @@ roundness :: proc(r: rl.Rectangle, px: f32) -> f32 {
 
 // A glass pane. `fill`'s alpha fades it (dialogs animating in); a near-opaque
 // fill frosts it more, for panels that carry a lot of text.
-draw_panel :: proc(r: rl.Rectangle, hi: bool, fill := rl.Color{}, fx := Ui_Fx.Panel) {
+// `tint` (a != 0) colours the glass itself, e.g. a game card's type (CARD_KIND_COL).
+draw_panel :: proc(r: rl.Rectangle, hi: bool, fill := rl.Color{}, fx := Ui_Fx.Panel, tint := rl.Color{}) {
 	fill := fill.a == 0 ? COL_PANEL : fill
 	alpha := clamp(f32(fill.a) / 190, 0, 1)
 	frost := (ui_theme_light ? f32(0.42) : f32(0.30)) + 0.22 * clamp((f32(fill.a) - 196) / 48, 0, 1)
 	draw_soft_shadow(r, RADIUS, alpha * (hi ? 1.4 : 1))
-	if hi {
+	if tint.a != 0 {
+		base := hi ? COL_PANEL_HI : fill
+		col := mix_color(base, tint, hi ? 0.55 : 0.45)
+		col.a = base.a
+		draw_glass(r, RADIUS, col, frost + (hi ? 0.18 : 0.12), hi ? COL_ACCENT : rl.Color{}, hi ? 0.55 : 0, alpha, fx = fx)
+	} else if hi {
 		draw_glass(r, RADIUS, COL_PANEL_HI, frost * 0.8, COL_ACCENT, 0.55, alpha, fx = fx)
 	} else {
 		draw_glass(r, RADIUS, fill, frost, alpha = alpha, fx = fx)
@@ -90,7 +96,7 @@ mouse_over :: proc(r: rl.Rectangle, modal := false) -> bool {
 	return rl.CheckCollisionPointRec(rl.GetMousePosition(), r)
 }
 
-ui_button :: proc(id: string, r: rl.Rectangle, label: string, focused := false, modal := false) -> bool {
+ui_button :: proc(id: string, r: rl.Rectangle, label: string, focused := false, modal := false, icon := Menu_Icon.None) -> bool {
 	hovered := mouse_over(r, modal)
 	if hovered do hover_enter(id)
 	hot := hovered || focused
@@ -102,7 +108,16 @@ ui_button :: proc(id: string, r: rl.Rectangle, label: string, focused := false, 
 	} else {
 		draw_glass(r, r.height * 0.5, modal ? COL_PANEL_SOLID : COL_PANEL, 0.22 + frost, refract = refract, fx = .Button)
 	}
-	draw_t_center(label, r.x + r.width * 0.5, r.y + (r.height - 20) * 0.5, 20, hot ? COL_TEXT : COL_MUTED)
+	col := hot ? COL_TEXT : COL_MUTED
+	cx := r.x + r.width * 0.5
+	if icon != .None {
+		ix := r.x + 22 + MENU_ICON_R
+		draw_menu_icon(icon, {ix, r.y + r.height * 0.5}, MENU_ICON_R, hot ? COL_ACCENT : COL_MUTED)
+		// centred, but never under the icon
+		left := ix + MENU_ICON_R + 14
+		if tw := measure_t(label, 20); cx - tw * 0.5 < left do cx = left + tw * 0.5
+	}
+	draw_t_center(label, cx, r.y + (r.height - 20) * 0.5, 20, col)
 	if hovered && rl.IsMouseButtonPressed(.LEFT) {
 		sfx_click()
 		return true
@@ -445,6 +460,7 @@ draw_footer :: proc(w, h: f32) {
 	case app.power_open, game_menu.open, home_menu.open, bios_menu.open, app_menu.open: draw_hints(w, h, []Hint{{"A", "Select"}, {"B", "Back"}})
 	case chan.preview: draw_hints(w, h, []Hint{{"A", chan.preview_btn == 1 ? "Start" : "Back"}, {"B", "Back"}})
 	case bkg_picker.open: draw_hints(w, h, []Hint{{"A", "Set Background"}, {"B", "Back"}})
+	case device_menu.open: draw_hints(w, h, []Hint{{"LEFT / RIGHT", "Change"}, {"A", "Select"}, {"B", "Back"}})
 	case mods_menu.open: draw_hints(w, h, []Hint{{"A", mods_menu.tab == 0 ? "Toggle" : "Use Preset"}, {"LB / RB", "Tabs"}, {"B", "Back"}})
 	case drives_menu.open, tabs_menu.open: draw_hints(w, h, []Hint{{"A", "Toggle"}, {"B", "Done"}})
 	case app.dropdown_open: draw_hints(w, h, []Hint{{"A", "Choose"}, {"B", "Close"}})
@@ -499,27 +515,34 @@ Card :: struct {
 	contain:     bool, // show the whole image (covers, icons) instead of filling and cropping
 	badge:       string, // small bubble in the art's top-right corner
 	badge2:      string, // a second bubble under it ("Suspended")
-	kind:        Card_Kind, // games: PC vs emulated get a tinted glass rim
+	kind:        Card_Kind, // games: the glass is tinted by type (CARD_KIND_COL)
 	tag:         string,    // e.g. "PC", "PS2", "NES"
 	disc:        string,    // small tag in the art's top-left corner ("Disc 2", "Disc 1/3")
 }
 
 Card_Kind :: enum {
 	Other,
-	Pc,
-	Emulated,
+	Pc,       // a self-contained PC game (_Saber folder + its exe)
+	Native,   // a ROM / disc the built-in libretro host plays
+	External, // a ROM that needs a separate emulator app
 }
 
 CARD_KIND_COL := [Card_Kind]rl.Color {
 	.Other    = {},
-	.Pc       = {236, 92, 84, 255},  // red-ish
-	.Emulated = {72, 204, 150, 255}, // green-ish
+	.Pc       = {72, 204, 110, 255}, // green
+	.Native   = {74, 150, 240, 255}, // blue
+	.External = {232, 84, 84, 255},  // red
+}
+
+// A platform with no libretro core candidates is played by an external emulator app.
+platform_external :: proc(p: Retro_Platform) -> bool {
+	return p != .None && len(RETRO_CORES[p]) == 0
 }
 
 game_kind :: proc(g: ^Game) -> (Card_Kind, string) {
 	if g.bios_dir != "" do return .Other, "BIOS"
 	if g.platform == .None do return .Pc, "PC"
-	return .Emulated, ascii_upper(RETRO_PLATFORM_DIR[g.platform], context.temp_allocator)
+	return platform_external(g.platform) ? .External : .Native, ascii_upper(RETRO_PLATFORM_DIR[g.platform], context.temp_allocator)
 }
 
 card_for :: proc(s: Screen, i: int) -> Card {
@@ -553,14 +576,15 @@ fade_color :: proc(c: rl.Color, a: f32) -> rl.Color {
 draw_card :: proc(c: Card, r: rl.Rectangle, hi: bool, title_size: f32 = 17, alpha: f32 = 1) {
 	box := r
 	if hi do box.y -= 6
+	// game type: the glass is tinted (green PC, blue libretro, red external emulator) with a matching rim
+	kind_col := CARD_KIND_COL[c.kind]
 	if alpha < 1 {
-		draw_panel(box, hi, fade_color(hi ? COL_PANEL_HI : COL_PANEL, alpha), .Card)
+		draw_panel(box, hi, fade_color(hi ? COL_PANEL_HI : COL_PANEL, alpha), .Card, kind_col)
 	} else {
-		draw_panel(box, hi, fx = .Card)
+		draw_panel(box, hi, fx = .Card, tint = kind_col)
 	}
 	if c.kind != .Other {
-		// PC vs emulated: a faint coloured rim on the glass, a bit stronger when focused
-		rl.DrawRectangleRoundedLinesEx(box, roundness(box, RADIUS), 10, hi ? 2 : 1.5, fade_color(with_alpha(CARD_KIND_COL[c.kind], hi ? 170 : 110), alpha))
+		rl.DrawRectangleRoundedLinesEx(box, roundness(box, RADIUS), 10, hi ? 2 : 1.5, fade_color(with_alpha(kind_col, hi ? 190 : 130), alpha))
 	}
 	art := rl.Rectangle{box.x + 8, box.y + 8, box.width - 16, box.height - 16 - TITLE_STRIP}
 	if hi do splash_focus_art = art
@@ -1033,6 +1057,7 @@ SETTINGS_LABELS := [Settings_Row]string {
 	.Wallpaper_Opacity = "Wallpaper opacity",
 	.Font        = "Font",
 	.Online_Mode = "Online Mode",
+	.Xbox_Button = "Xbox button opens",
 	.Ignored_Drives = "Ignored drives",
 	.Visible_Tabs = "Visible Tabs",
 	.Emulation   = "Emulation",
@@ -1046,7 +1071,8 @@ SETTINGS_LABELS := [Settings_Row]string {
 // Returns the index of a clicked option, or -1.
 // Title, subtitle and a column of buttons; returns the one clicked (-1 = none). With `hover`, the
 // mouse also moves that selection.
-draw_modal_menu :: proc(title, sub: string, labels: []string, sel: int, t: f32, w, h: f32, interactive: bool, pw: f32 = 460, hover: ^int = nil, marquee := true) -> int {
+// `icons` (optional, one per label) draws a Menu_Icon at each button's left.
+draw_modal_menu :: proc(title, sub: string, labels: []string, sel: int, t: f32, w, h: f32, interactive: bool, pw: f32 = 460, hover: ^int = nil, marquee := true, icons: []Menu_Icon = nil) -> int {
 	bh: f32 = 54
 	gap: f32 = 10
 	r := modal_panel({0, 0, w, h}, pw, 104 + f32(len(labels)) * (bh + gap) + 14, t)
@@ -1056,14 +1082,181 @@ draw_modal_menu :: proc(title, sub: string, labels: []string, sel: int, t: f32, 
 	clicked := -1
 	for label, i in labels {
 		br := rl.Rectangle{r.x + 24, r.y + 104 + f32(i) * (bh + gap), r.width - 48, bh}
+		icon := i < len(icons) ? icons[i] : .None
 		if interactive {
 			if hover != nil && mouse_over(br, true) do hover^ = i
-			if ui_button(fmt.tprintf("modal-%d", i), br, label, i == (hover != nil ? hover^ : sel), true) do clicked = i
+			if ui_button(fmt.tprintf("modal-%d", i), br, label, i == (hover != nil ? hover^ : sel), true, icon) do clicked = i
 		} else {
-			ui_button("", br, label, false, true)
+			ui_button("", br, label, false, true, icon)
 		}
 	}
 	return clicked
+}
+
+// ---------------------------------------------------------------------------
+// Menu icons: small line drawings (raylib shapes, no atlas) for menu rows, `r` = half size.
+
+MENU_ICON_R :: 11
+
+Menu_Icon :: enum u8 {
+	None,
+	Play,
+	Pause,
+	Install,  // arrow into a tray
+	Device,   // USB stick
+	Cancel,   // stop in a circle
+	Folder,
+	Mods,     // sliders
+	Plugin,   // plug
+	Delete,   // bin
+	Close,    // X
+	Save,     // floppy
+	Load,     // arrow out of a tray
+	Settings, // gear
+	Power,
+	Restart,  // circular arrow
+	Log_Out,
+	Desktop,
+	Home,
+	Star,
+	Image,
+	Disc,
+	Check,
+}
+
+// raylib culls clockwise triangles: wind them the way it wants.
+icon_tri :: proc(a, b, c: rl.Vector2, col: rl.Color) {
+	if (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x) > 0 {
+		rl.DrawTriangle(a, c, b, col)
+	} else {
+		rl.DrawTriangle(a, b, c, col)
+	}
+}
+
+// Angle in degrees, 0 = right, growing clockwise (raylib's DrawRing convention).
+icon_polar :: proc(c: rl.Vector2, rad, deg: f32) -> rl.Vector2 {
+	a := deg * math.PI / 180
+	return {c.x + math.cos(a) * rad, c.y + math.sin(a) * rad}
+}
+
+draw_menu_icon :: proc(icon: Menu_Icon, c: rl.Vector2, r: f32, col: rl.Color) {
+	th := max(r * 0.17, 1.6) // stroke
+	line :: proc(c: rl.Vector2, r: f32, x0, y0, x1, y1: f32, th: f32, col: rl.Color) {
+		rl.DrawLineEx({c.x + x0 * r, c.y + y0 * r}, {c.x + x1 * r, c.y + y1 * r}, th, col)
+	}
+	box :: proc(c: rl.Vector2, r: f32, x, y, w, h: f32, th: f32, col: rl.Color, round: f32 = 0.25) {
+		rl.DrawRectangleRoundedLinesEx({c.x + x * r, c.y + y * r, w * r, h * r}, round, 6, th, col)
+	}
+	fill :: proc(c: rl.Vector2, r: f32, x, y, w, h: f32, col: rl.Color) {
+		rl.DrawRectangleRec({c.x + x * r, c.y + y * r, w * r, h * r}, col)
+	}
+	p :: proc(c: rl.Vector2, r, x, y: f32) -> rl.Vector2 { return {c.x + x * r, c.y + y * r} }
+	switch icon {
+	case .None:
+	case .Play:
+		icon_tri(p(c, r, -0.55, -0.8), p(c, r, -0.55, 0.8), p(c, r, 0.85, 0), col)
+	case .Pause:
+		fill(c, r, -0.6, -0.75, 0.4, 1.5, col)
+		fill(c, r, 0.2, -0.75, 0.4, 1.5, col)
+	case .Install, .Load:
+		up := icon == .Load
+		line(c, r, 0, up ? 0.35 : -0.95, 0, up ? -0.55 : 0.1, th, col)
+		if up {
+			icon_tri(p(c, r, 0, -0.95), p(c, r, -0.45, -0.4), p(c, r, 0.45, -0.4), col)
+		} else {
+			icon_tri(p(c, r, 0, 0.5), p(c, r, -0.45, -0.05), p(c, r, 0.45, -0.05), col)
+		}
+		line(c, r, -0.9, 0.35, -0.9, 0.9, th, col)
+		line(c, r, -0.9 - th * 0.5 / r, 0.9, 0.9 + th * 0.5 / r, 0.9, th, col)
+		line(c, r, 0.9, 0.9, 0.9, 0.35, th, col)
+	case .Device:
+		box(c, r, -0.5, -0.3, 1.0, 1.25, th, col, 0.35)
+		box(c, r, -0.32, -0.95, 0.64, 0.65, th, col, 0.1)
+		fill(c, r, -0.17, -0.75, 0.12, 0.2, col)
+		fill(c, r, 0.05, -0.75, 0.12, 0.2, col)
+	case .Cancel:
+		rl.DrawRing(c, r * 0.95 - th, r * 0.95, 0, 360, 32, col)
+		fill(c, r, -0.32, -0.32, 0.64, 0.64, col)
+	case .Folder:
+		box(c, r, -0.95, -0.5, 1.9, 1.3, th, col, 0.15)
+		rl.DrawRectangleRounded({c.x - r * 0.95, c.y - r * 0.8, r * 0.85, r * 0.45}, 0.4, 4, col)
+	case .Mods:
+		knobs := [3]f32{0.35, -0.4, 0.1}
+		for kx, k in knobs {
+			y := -0.6 + f32(k) * 0.6
+			line(c, r, -0.9, y, 0.9, y, th, col)
+			rl.DrawCircleV(p(c, r, kx, y), r * 0.24, col)
+		}
+	case .Plugin:
+		rl.DrawRectangleRounded({c.x - r * 0.6, c.y - r * 0.35, r * 1.2, r * 0.8}, 0.45, 6, col)
+		line(c, r, -0.28, -0.35, -0.28, -0.95, th, col)
+		line(c, r, 0.28, -0.35, 0.28, -0.95, th, col)
+		line(c, r, 0, 0.45, 0, 0.95, th, col)
+	case .Delete:
+		line(c, r, -0.85, -0.6, 0.85, -0.6, th, col)
+		box(c, r, -0.25, -0.95, 0.5, 0.4, th * 0.8, col, 0.3)
+		line(c, r, -0.62, -0.6, -0.5, 0.92, th, col)
+		line(c, r, -0.5, 0.92, 0.5, 0.92, th, col)
+		line(c, r, 0.5, 0.92, 0.62, -0.6, th, col)
+		line(c, r, -0.18, -0.3, -0.15, 0.62, th * 0.8, col)
+		line(c, r, 0.18, -0.3, 0.15, 0.62, th * 0.8, col)
+	case .Close:
+		line(c, r, -0.7, -0.7, 0.7, 0.7, th * 1.2, col)
+		line(c, r, -0.7, 0.7, 0.7, -0.7, th * 1.2, col)
+	case .Save:
+		box(c, r, -0.85, -0.85, 1.7, 1.7, th, col, 0.15)
+		fill(c, r, -0.45, -0.85, 0.85, 0.55, col)
+		fill(c, r, -0.5, 0.2, 1.0, 0.6, col)
+	case .Settings:
+		for k in 0 ..< 8 {
+			a := f32(k) * 45
+			rl.DrawLineEx(icon_polar(c, r * 0.5, a), icon_polar(c, r * 0.98, a), th * 1.7, col)
+		}
+		rl.DrawRing(c, r * 0.3, r * 0.72, 0, 360, 24, col)
+	case .Power:
+		rl.DrawRing(c, r * 0.85 - th, r * 0.85, -50, 230, 28, col)
+		line(c, r, 0, -1, 0, -0.1, th, col)
+	case .Restart:
+		rl.DrawRing(c, r * 0.8 - th, r * 0.8, 20, 300, 28, col)
+		// arrow head at the ring's end, pointing on along the circle
+		a: f32 = 300 * math.PI / 180
+		e := icon_polar(c, r * 0.8 - th * 0.5, 300)
+		t := rl.Vector2{-math.sin(a), math.cos(a)}
+		n := rl.Vector2{math.cos(a), math.sin(a)}
+		icon_tri(e + t * r * 0.5, e + n * r * 0.38, e - n * r * 0.38, col)
+	case .Log_Out:
+		line(c, r, -0.1, -0.9, -0.85, -0.9, th, col)
+		line(c, r, -0.85, -0.9, -0.85, 0.9, th, col)
+		line(c, r, -0.85, 0.9, -0.1, 0.9, th, col)
+		line(c, r, -0.35, 0, 0.55, 0, th, col)
+		icon_tri(p(c, r, 0.95, 0), p(c, r, 0.45, -0.42), p(c, r, 0.45, 0.42), col)
+	case .Desktop:
+		box(c, r, -0.95, -0.8, 1.9, 1.25, th, col, 0.15)
+		line(c, r, 0, 0.45, 0, 0.85, th, col)
+		line(c, r, -0.45, 0.88, 0.45, 0.88, th, col)
+	case .Home:
+		icon_tri(p(c, r, 0, -0.95), p(c, r, -0.95, -0.05), p(c, r, 0.95, -0.05), col)
+		box(c, r, -0.6, -0.1, 1.2, 1.0, th, col, 0.1)
+		fill(c, r, -0.18, 0.35, 0.36, 0.55, col)
+	case .Star:
+		for k in 0 ..< 5 {
+			a := f32(k) * 72 - 90
+			icon_tri(c, icon_polar(c, r, a), icon_polar(c, r * 0.42, a + 36), col)
+			icon_tri(c, icon_polar(c, r * 0.42, a - 36), icon_polar(c, r, a), col)
+		}
+	case .Image:
+		box(c, r, -0.95, -0.8, 1.9, 1.6, th, col, 0.15)
+		icon_tri(p(c, r, -0.7, 0.6), p(c, r, -0.15, -0.15), p(c, r, 0.35, 0.6), col)
+		icon_tri(p(c, r, 0.05, 0.6), p(c, r, 0.4, 0.1), p(c, r, 0.75, 0.6), col)
+		rl.DrawCircleV(p(c, r, 0.45, -0.35), r * 0.18, col)
+	case .Disc:
+		rl.DrawRing(c, r * 0.95 - th, r * 0.95, 0, 360, 32, col)
+		rl.DrawRing(c, r * 0.22, r * 0.22 + th, 0, 360, 16, col)
+		rl.DrawRing(c, r * 0.58, r * 0.58 + th * 0.6, 200, 260, 8, col)
+	case .Check:
+		line(c, r, -0.8, 0.05, -0.25, 0.6, th * 1.2, col)
+		line(c, r, -0.25, 0.6, 0.8, -0.6, th * 1.2, col)
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -1122,7 +1315,7 @@ draw_power_dialog :: proc(w, h: f32) {
 		title = fmt.tprintf("%s?", POWER_LABELS[app.power_confirm])
 		sub = "Unsaved progress in running games will be lost"
 	}
-	if clicked := draw_modal_menu(title, sub, power_labels(), app.power_sel, app.power_t, w, h, app.power_open); clicked >= 0 {
+	if clicked := draw_modal_menu(title, sub, power_labels(), app.power_sel, app.power_t, w, h, app.power_open, icons = power_icons()); clicked >= 0 {
 		app.power_sel = clicked
 		apply_power_choice()
 	}

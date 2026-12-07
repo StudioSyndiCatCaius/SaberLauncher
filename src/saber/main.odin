@@ -132,6 +132,7 @@ main :: proc() {
 	draw_splash("Loading theme")
 	theme_init()
 	xinput_init()
+	gamebar_guide_block(!app.settings.guide_gamebar) // the Xbox button is Saber's Home
 
 	draw_splash("Loading plugins")
 	plugins_init()
@@ -185,6 +186,7 @@ main :: proc() {
 	theme_shutdown()
 	rl.CloseAudioDevice()
 	rl.CloseWindow()
+	gamebar_guide_block(false) // the user's Game Bar setting back
 	if app.restart do restart_self()
 }
 
@@ -365,7 +367,7 @@ draw_menus :: proc(w, h: f32) {
 // A modal is on screen (fading in or out included).
 dialog_visible :: proc() -> bool {
 	return plugin_dialog_open() || modal_visible(app.power_open, app.power_t) || modal_visible(emu_menu.open, emu_menu.t) ||
-		modal_visible(game_menu.open, game_menu.t) || modal_visible(mods_menu.open, mods_menu.t) || modal_visible(home_menu.open, home_menu.t) || modal_visible(app_menu.open, app_menu.t) ||
+		modal_visible(game_menu.open, game_menu.t) || modal_visible(device_menu.open, device_menu.t) || modal_visible(mods_menu.open, mods_menu.t) || modal_visible(home_menu.open, home_menu.t) || modal_visible(app_menu.open, app_menu.t) ||
 		modal_visible(bios_menu.open, bios_menu.t) || modal_visible(explorer.open, explorer.t) || modal_visible(pview.open, pview.t) ||
 		modal_visible(chan.preview, chan.preview_t)
 }
@@ -414,6 +416,7 @@ handle_app_input :: proc() {
 	case app.swipe_t < 1:      return
 	case chan.preview:         modal = channel_preview_input
 	case game_menu.open:       modal = game_menu_input
+	case device_menu.open:     modal = device_menu_input
 	case mods_menu.open:       modal = mods_menu_input
 	case home_menu.open:       modal = home_menu_input
 	case app_menu.open:        modal = app_menu_input
@@ -528,6 +531,28 @@ power_actions :: proc() -> []Power_Action {
 	@(static) standalone := [?]Power_Action{.Cancel, .Quit}
 	if app.in_shell do return shell[:]
 	return app.settings.launch_mode == .Standalone ? standalone[:] : autorun[:]
+}
+
+POWER_ICONS := [Power_Action]Menu_Icon {
+	.Cancel          = .Close,
+	.Quit            = .Power,
+	.Quit_To_Desktop = .Desktop,
+	.Log_Out         = .Log_Out,
+	.Restart         = .Restart,
+	.Shut_Down       = .Power,
+}
+
+// One per power_labels row.
+power_icons :: proc() -> []Menu_Icon {
+	@(static) icons: [len(Power_Action)]Menu_Icon
+	if app.power_confirm != .Cancel {
+		icons[0] = .Close
+		icons[1] = POWER_ICONS[app.power_confirm]
+		return icons[:2]
+	}
+	actions := power_actions()
+	for a, i in actions do icons[i] = POWER_ICONS[a]
+	return icons[:len(actions)]
 }
 
 power_labels :: proc() -> []string {
@@ -785,6 +810,7 @@ draw_menu_scene :: proc(w, h: f32) {
 	draw_batch_card(w, h)
 	draw_power_dialog(w, h)
 	draw_game_menu(w, h)
+	draw_device_menu(w, h)
 	draw_mods_menu(w, h)
 	draw_home_menu(w, h)
 	draw_app_menu(w, h)

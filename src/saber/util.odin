@@ -103,6 +103,92 @@ ini_get :: proc(text, key: string) -> (string, bool) {
 	return "", false
 }
 
+// `text` with key=value replacing its first key= line (others dropped), else appended; value ""
+// removes the key (temp).
+ini_set :: proc(text, key, value: string) -> string {
+	sb := strings.builder_make(context.temp_allocator)
+	done := false
+	it := text
+	for line in strings.split_lines_iterator(&it) {
+		l := strings.trim_space(line)
+		if eq := strings.index_byte(l, '='); eq > 0 && l[0] != ';' && l[0] != '#' && eq_fold(strings.trim_space(l[:eq]), key) {
+			if !done && value != "" do fmt.sbprintf(&sb, "%s=%s\n", key, value)
+			done = true
+			continue
+		}
+		strings.write_string(&sb, line)
+		strings.write_byte(&sb, '\n')
+	}
+	if !done && value != "" do fmt.sbprintf(&sb, "%s=%s\n", key, value)
+	return strings.to_string(sb)
+}
+
+// Sectioned ini files (other programs' configs, e.g. Qt's qt-config.ini): `[section]` headers, keys
+// compared ASCII-case-insensitively, values raw (trimmed, quotes kept). Section "" = the lines before
+// the first header.
+
+ini_header :: proc(l: string) -> (name: string, ok: bool) {
+	if len(l) >= 2 && l[0] == '[' && l[len(l) - 1] == ']' do return l[1:len(l) - 1], true
+	return "", false
+}
+
+ini_section_get :: proc(text, section, key: string) -> (string, bool) {
+	cur := ""
+	it := text
+	for line in strings.split_lines_iterator(&it) {
+		l := strings.trim_space(line)
+		if name, ok := ini_header(l); ok {
+			cur = name
+			continue
+		}
+		if !eq_fold(cur, section) || l == "" || l[0] == ';' || l[0] == '#' do continue
+		if eq := strings.index_byte(l, '='); eq > 0 && eq_fold(strings.trim_space(l[:eq]), key) do return strings.trim_space(l[eq + 1:]), true
+	}
+	return "", false
+}
+
+// `text` with key=value in [section]: replaces the first such line (later duplicates dropped), else
+// adds it at the end of the section, else adds the section at the end. `remove` deletes the key.
+// Keeps the file's line endings (CRLF / LF). Temp.
+ini_section_set :: proc(text, section, key, value: string, remove := false) -> string {
+	nl := strings.contains(text, "\r\n") ? "\r\n" : "\n"
+	sb := strings.builder_make(context.temp_allocator)
+	line_out :: proc(sb: ^strings.Builder, s, nl: string) {
+		strings.write_string(sb, s)
+		strings.write_string(sb, nl)
+	}
+	done := remove
+	in_sec := section == ""
+	seen := in_sec
+	it := text
+	for line in strings.split_lines_iterator(&it) {
+		l := strings.trim_space(line)
+		if name, ok := ini_header(l); ok {
+			if in_sec && !done {
+				line_out(&sb, fmt.tprintf("%s=%s", key, value), nl)
+				done = true
+			}
+			in_sec = eq_fold(name, section)
+			seen ||= in_sec
+			line_out(&sb, line, nl)
+			continue
+		}
+		if in_sec && l != "" && l[0] != ';' && l[0] != '#' {
+			if eq := strings.index_byte(l, '='); eq > 0 && eq_fold(strings.trim_space(l[:eq]), key) {
+				if !done do line_out(&sb, fmt.tprintf("%s=%s", key, value), nl)
+				done = true
+				continue
+			}
+		}
+		line_out(&sb, line, nl)
+	}
+	if !done {
+		if !seen do line_out(&sb, fmt.tprintf("[%s]", section), nl)
+		line_out(&sb, fmt.tprintf("%s=%s", key, value), nl)
+	}
+	return strings.to_string(sb)
+}
+
 // Clones the value of `key` into dst (only a non-empty one with `nonempty`); true when found.
 ini_str :: proc(text, key: string, dst: ^string, nonempty := false) -> bool {
 	v, found := ini_get(text, key)

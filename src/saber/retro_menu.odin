@@ -301,7 +301,7 @@ emu_platforms :: proc() -> []Retro_Platform {
 	@(static) list: [len(Retro_Platform)]Retro_Platform
 	@(static) n: int
 	if n == 0 {
-		for p in Retro_Platform do if p != .None {
+		for p in Retro_Platform do if p != .None && !platform_external(p) {
 			list[n] = p
 			n += 1
 		}

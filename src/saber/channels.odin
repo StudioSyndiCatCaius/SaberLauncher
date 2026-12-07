@@ -85,6 +85,12 @@ Channel_Menu_Row :: enum {
 	Close,
 }
 
+CHANNEL_MENU_ICONS := [Channel_Menu_Row]Menu_Icon {
+	.Resume  = .Play,
+	.Restart = .Restart,
+	.Close   = .Close,
+}
+
 CHANNEL_MENU_LABELS := [Channel_Menu_Row]string {
 	.Resume  = "Resume",
 	.Restart = "Restart Channel",
@@ -972,8 +978,8 @@ channel_menu_choose :: proc(row: Channel_Menu_Row) {
 draw_channel_menu :: proc(w, h: f32) {
 	if !modal_fade(&chan.menu_t, chan.menu_open && channel_running()) do return
 	if !channel_running() do return
-	labels := CHANNEL_MENU_LABELS
-	clicked := draw_modal_menu(chan.list[chan.running].name, "Home Menu", slice.enumerated_array(&labels), chan.menu_sel, chan.menu_t, w, h, chan.menu_open, 480, &chan.menu_sel, false)
+	labels, icons := CHANNEL_MENU_LABELS, CHANNEL_MENU_ICONS
+	clicked := draw_modal_menu(chan.list[chan.running].name, "Home Menu", slice.enumerated_array(&labels), chan.menu_sel, chan.menu_t, w, h, chan.menu_open, 480, &chan.menu_sel, false, slice.enumerated_array(&icons))
 	if clicked >= 0 do channel_menu_choose(Channel_Menu_Row(clicked))
 	if chan.menu_t >= 0.5 do draw_hints(w, h, []Hint{{"A", "Select"}, {"B", "Resume"}})
 }

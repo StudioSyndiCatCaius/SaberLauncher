@@ -48,6 +48,7 @@ Retro_Platform :: enum {
 	WII,
 	PS3, // decrypted disc images (.iso), played by RPCS3
 	N3DS, // decrypted ROMs (.3ds/.cci/.cxi/.cia), n3ds.odin
+	SWITCH, // .nsp/.xci/.nro: no libretro core, played by an external emulator (EXT_EMU_DEFAULT, Eden)
 }
 
 RETRO_PLATFORM_NAME := [Retro_Platform]string {
@@ -72,6 +73,7 @@ RETRO_PLATFORM_NAME := [Retro_Platform]string {
 	.WII   = "Wii",
 	.PS3   = "PlayStation 3",
 	.N3DS  = "Nintendo 3DS",
+	.SWITCH = "Nintendo Switch",
 }
 RETRO_PLATFORM_DIR := [Retro_Platform]string {
 	.None  = "",
@@ -95,9 +97,10 @@ RETRO_PLATFORM_DIR := [Retro_Platform]string {
 	.WII   = "wii",
 	.PS3   = "ps3",
 	.N3DS  = "3ds",
+	.SWITCH = "switch",
 }
 
-// First core found wins.
+// First core found wins. An empty list = an external emulator platform (platform_external).
 RETRO_CORES := [Retro_Platform][]string {
 	.None  = {},
 	.PS1   = {"swanstation_libretro.dll", "mednafen_psx_hw_libretro.dll", "mednafen_psx_libretro.dll", "pcsx_rearmed_libretro.dll"},
@@ -120,6 +123,7 @@ RETRO_CORES := [Retro_Platform][]string {
 	.WII   = {"dolphin_libretro.dll"},
 	.PS3   = {"rpcs3_libretro.dll"},
 	.N3DS  = {"azahar_libretro.dll", "citra_libretro.dll"},
+	.SWITCH = {},
 }
 
 // Saber only presents software frames, so make cores pick their software renderer.
@@ -1137,6 +1141,17 @@ Pause_Item :: enum {
 	Quit,
 }
 
+PAUSE_ITEM_ICONS := [Pause_Item]Menu_Icon {
+	.Resume       = .Play,
+	.Quick_Save   = .Save,
+	.Quick_Load   = .Load,
+	.Save_State   = .Save,
+	.Load_State   = .Load,
+	.Suspend      = .Pause,
+	.Emu_Settings = .Settings,
+	.Quit         = .Power,
+}
+
 PAUSE_ITEM_LABELS := [Pause_Item]string {
 	.Resume       = "Resume",
 	.Quick_Save   = "Quick Save",
@@ -1189,9 +1204,12 @@ retro_pause_menu :: proc(g: ^Game) {
 	items := retro_pause_items()
 	labels := make([]string, len(items))
 	defer delete(labels)
+	icons := make([]Menu_Icon, len(items))
+	defer delete(icons)
 	emu_item := 0
 	for it, i in items {
 		labels[i] = PAUSE_ITEM_LABELS[it]
+		icons[i] = PAUSE_ITEM_ICONS[it]
 		if it == .Emu_Settings do emu_item = i
 	}
 	// Quicksave mode shows the quicksave's screenshot beside the menu
@@ -1274,7 +1292,7 @@ retro_pause_menu :: proc(g: ^Game) {
 		app.pause_t = smooth_to(app.pause_t, 1, 12)
 		w, h := retro_overlay_begin()
 		dim_screen(w, h, 150 * app.pause_t)
-		if clicked := draw_modal_menu(g.title, sub, labels, app.pause_sel, app.pause_t, w, h, true); clicked >= 0 {
+		if clicked := draw_modal_menu(g.title, sub, labels, app.pause_sel, app.pause_t, w, h, true, icons = icons); clicked >= 0 {
 			app.pause_sel = clicked
 			input.confirm = true
 		}

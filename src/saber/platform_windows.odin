@@ -4,6 +4,7 @@ import "core:c"
 import "core:fmt"
 import "core:os"
 import "core:path/filepath"
+import "core:strconv"
 import "core:strings"
 import "core:sync"
 import win "core:sys/windows"
@@ -75,10 +76,13 @@ import rl "vendor:raylib"
 //   proc_pid(pi: Proc_Info) -> u32
 //   proc_release(pi: Proc_Info)
 //   proc_alive(h: Proc_Handle) -> bool
+//   spawn_hidden(exe, cmd, work_dir: string) -> (Proc_Info, bool)
+//   proc_exit_code(h: Proc_Handle) -> (code: u32, done: bool)
 //   Proc_Row :: struct
 //   snapshot_processes(rows: []Proc_Row, match_name: string) -> int
 //   session_close(s: ^Session)
 //   session_kill(s: ^Session)
+//   session_freeze(s: ^Session, freeze: bool)
 //   xinput_init()
 //   xinput_guide_down() -> bool
 //   capture_screen() -> (rl.Texture2D, bool)
@@ -91,6 +95,7 @@ import rl "vendor:raylib"
 //   system_logoff() -> bool
 //   system_restart() -> bool
 //   system_shutdown() -> bool
+//   gamebar_guide_block(block: bool)
 //   open_desktop()
 //
 // window_<os>.odin
@@ -101,6 +106,10 @@ import rl "vendor:raylib"
 //   show_window_on_top(topmost: bool)
 //   restore_after_child()
 //   keep_fullscreen()
+//   send_keys(seq: string) -> bool
+//   dir_link(link, target: string) -> bool
+//   dir_link_target(path: string) -> (target: string, ok: bool)
+//   dir_unlink(path: string) -> bool
 
 // ======== platform_windows ========
 
@@ -669,6 +678,15 @@ volume_serial :: proc(letter: u8) -> (serial: u32, present: bool) {
 	return serial, bool(ok)
 }
 
+// The volume's file system ("NTFS", "exFAT", "FAT32"...; "" = unknown; temp). Like volume_label,
+// never on an optical drive from the main thread.
+volume_fs_name :: proc(letter: u8) -> string {
+	root := [4]u16{u16(letter), ':', '\\', 0}
+	name: [64]u16
+	if !GetVolumeInformationW(win.LPCWSTR(raw_data(root[:])), nil, 0, nil, nil, nil, raw_data(name[:]), u32(len(name))) do return ""
+	return wide_to_utf8(raw_data(name[:]), -1)
+}
+
 // Bytes this user may still write on the volume holding `dir` (which must exist); false = unknown.
 disk_free_bytes :: proc(dir: string) -> (i64, bool) {
 	free: win.ULARGE_INTEGER
@@ -1177,6 +1195,34 @@ proc_alive :: proc(h: Proc_Handle) -> bool {
 	return win.WaitForSingleObject(h, 0) == win.WAIT_TIMEOUT
 }
 
+// A background program with no window (Lua `Run`, e.g. an unpacker); doesn't wait for it.
+spawn_hidden :: proc(exe, cmd, work_dir: string) -> (Proc_Info, bool) {
+	cmd_w := win.utf8_to_wstring(cmd) // CreateProcessW may write to the command line buffer
+	si := win.STARTUPINFOW{cb = size_of(win.STARTUPINFOW)}
+	pi: win.PROCESS_INFORMATION
+	ok := win.CreateProcessW(
+		win.utf8_to_wstring(exe),
+		cmd_w,
+		nil,
+		nil,
+		false,
+		win.CREATE_UNICODE_ENVIRONMENT | win.CREATE_NO_WINDOW,
+		nil,
+		work_dir != "" ? win.utf8_to_wstring(work_dir) : nil,
+		&si,
+		&pi,
+	)
+	return pi, bool(ok)
+}
+
+// The exit code once the process has ended (done = false while it still runs).
+proc_exit_code :: proc(h: Proc_Handle) -> (code: u32, done: bool) {
+	if win.WaitForSingleObject(h, 0) == win.WAIT_TIMEOUT do return 0, false
+	exit: win.DWORD
+	if !win.GetExitCodeProcess(h, &exit) do return max(u32), true
+	return u32(exit), true
+}
+
 Proc_Row :: struct {
 	pid, ppid: u32,
 	named:     bool, // exe name matched `match_name`
@@ -1265,6 +1311,28 @@ session_kill :: proc(s: ^Session) {
 	}
 	win.TerminateProcess(s.handle, 1)
 }
+
+// Suspends (freeze) or resumes every tracked process: the overlay's freeze_in_overlay. ntdll's
+// NtSuspendProcess / NtResumeProcess nest like SuspendThread, so calls must pair up.
+session_freeze :: proc(s: ^Session, freeze: bool) {
+	@(static) suspend, resume: proc "system" (h: win.HANDLE) -> i32
+	if suspend == nil {
+		nt := win.GetModuleHandleW(win.L("ntdll.dll"))
+		if nt == nil do return
+		suspend = auto_cast win.GetProcAddress(nt, "NtSuspendProcess")
+		resume = auto_cast win.GetProcAddress(nt, "NtResumeProcess")
+		if suspend == nil || resume == nil do return
+	}
+	for p in s.pids[:s.pid_count] {
+		h := win.OpenProcess(PROCESS_SUSPEND_RESUME, false, p)
+		if h == nil do continue
+		if freeze do suspend(h)
+		else do resume(h)
+		win.CloseHandle(h)
+	}
+}
+
+PROCESS_SUSPEND_RESUME :: 0x0800
 
 // ---------------------------------------------------------------------------
 // The Xbox button is only exposed by the undocumented XInputGetStateEx (ordinal 100).
@@ -1427,6 +1495,47 @@ reg_delete :: proc(subkey, name: string) -> bool {
 	defer win.RegCloseKey(key)
 	status := RegDeleteValueW(key, win.utf8_to_wstring(name))
 	return status == 0 || status == win.LSTATUS(win.ERROR_FILE_NOT_FOUND)
+}
+
+// HKCU DWORD value; found = false when missing.
+reg_read_dword :: proc(subkey, name: string) -> (v: u32, found: bool) {
+	size := u32(size_of(u32))
+	status := win.RegGetValueW(win.HKEY_CURRENT_USER, win.utf8_to_wstring(subkey), win.utf8_to_wstring(name), win.RRF_RT_REG_DWORD, nil, &v, &size)
+	return v, status == 0
+}
+
+reg_write_dword :: proc(subkey, name: string, v: u32) -> bool {
+	key: win.HKEY
+	disp: u32
+	if win.RegCreateKeyExW(win.HKEY_CURRENT_USER, win.utf8_to_wstring(subkey), 0, nil, 0, win.KEY_SET_VALUE, nil, &key, &disp) != 0 do return false
+	defer win.RegCloseKey(key)
+	v := v
+	return win.RegSetValueExW(key, win.utf8_to_wstring(name), 0, win.REG_DWORD, cast(^win.BYTE)&v, size_of(u32)) == 0
+}
+
+// Windows' "Open Xbox Game Bar using this button on a controller" (Settings > Gaming), i.e. the
+// Xbox button. While Saber runs it is turned off so the button only opens Saber's menu; the user's
+// own value is kept in GAMEBAR_SAVED ("1" / "0" / "none" = was never set, which means on) until
+// gamebar_guide_block(false) puts it back. The saved value outlives a crash: a later start keeps
+// it and the next clean exit restores it.
+GAMEBAR_SUBKEY :: "Software\\Microsoft\\GameBar"
+GAMEBAR_VALUE :: "UseNexusForGameBarEnabled"
+SABER_SUBKEY :: "Software\\Saber"
+GAMEBAR_SAVED :: "GameBarGuideButton"
+
+gamebar_guide_block :: proc(block: bool) {
+	saved := reg_read_sz(SABER_SUBKEY, GAMEBAR_SAVED)
+	if block {
+		if saved == "" {
+			v, found := reg_read_dword(GAMEBAR_SUBKEY, GAMEBAR_VALUE)
+			if !reg_write_sz(SABER_SUBKEY, GAMEBAR_SAVED, !found ? "none" : v != 0 ? "1" : "0") do return // never block without a way back
+		}
+		reg_write_dword(GAMEBAR_SUBKEY, GAMEBAR_VALUE, 0)
+	} else if saved != "" {
+		if saved == "none" do reg_delete(GAMEBAR_SUBKEY, GAMEBAR_VALUE)
+		else do reg_write_dword(GAMEBAR_SUBKEY, GAMEBAR_VALUE, saved == "1" ? 1 : 0)
+		reg_delete(SABER_SUBKEY, GAMEBAR_SAVED)
+	}
 }
 
 apply_launch_mode :: proc(mode: Launch_Mode) -> (ok: bool, err: string) {
@@ -1633,6 +1742,9 @@ GetDC: proc "system" (hWnd: win.HWND) -> win.HDC
 ReleaseDC: proc "system" (hWnd: win.HWND, hDC: win.HDC) -> i32
 CreateWindowExW: proc "system" (dwExStyle: win.DWORD, lpClassName, lpWindowName: win.LPCWSTR, dwStyle: win.DWORD, X, Y, nWidth, nHeight: i32, hWndParent: win.HWND, hMenu: win.HMENU, hInstance: win.HINSTANCE, lpParam: win.LPVOID) -> win.HWND
 DestroyWindow: proc "system" (hWnd: win.HWND) -> win.BOOL
+SendInput: proc "system" (cInputs: win.UINT, pInputs: [^]win.INPUT, cbSize: i32) -> win.UINT
+MapVirtualKeyW: proc "system" (uCode, uMapType: win.UINT) -> win.UINT
+VkKeyScanW: proc "system" (ch: u16) -> i16
 
 @(init)
 load_user32 :: proc "contextless" () {
@@ -1666,6 +1778,9 @@ load_user32 :: proc "contextless" () {
 	ReleaseDC = auto_cast win.GetProcAddress(mod, "ReleaseDC")
 	CreateWindowExW = auto_cast win.GetProcAddress(mod, "CreateWindowExW")
 	DestroyWindow = auto_cast win.GetProcAddress(mod, "DestroyWindow")
+	SendInput = auto_cast win.GetProcAddress(mod, "SendInput")
+	MapVirtualKeyW = auto_cast win.GetProcAddress(mod, "MapVirtualKeyW")
+	VkKeyScanW = auto_cast win.GetProcAddress(mod, "VkKeyScanW")
 }
 
 MONITOR_DEFAULTTONEAREST :: 2
@@ -1710,6 +1825,164 @@ window_rect :: proc(hwnd: win.HWND) -> win.RECT {
 	r: win.RECT
 	GetWindowRect(hwnd, &r)
 	return r
+}
+
+// ---- directory links: NTFS junctions (no admin rights or Developer Mode, any local drive) ----
+
+// Makes `link` (must not exist; its parent must) a link to the folder `target`.
+dir_link :: proc(link, target: string) -> bool {
+	full, err := filepath.abs(target, context.temp_allocator)
+	if err != nil do return false
+	full, _ = strings.replace_all(full, "/", "\\", context.temp_allocator)
+	full = strings.trim_right(full, "\\")
+	if len(full) < 2 || full[1] != ':' do return false // junctions need a drive path
+	if len(full) == 2 do full = strings.concatenate({full, "\\"}, context.temp_allocator)
+	subst := win.utf8_to_utf16(strings.concatenate({"\\??\\", full}, context.temp_allocator), context.temp_allocator)
+	print := win.utf8_to_utf16(full, context.temp_allocator)
+	sub_b, print_b := len(subst) * 2, len(print) * 2
+	data_len := 8 + sub_b + 2 + print_b + 2
+	if 8 + data_len > win.MAXIMUM_REPARSE_DATA_BUFFER_SIZE do return false
+	buf := make([]u8, 8 + data_len, context.temp_allocator)
+	put16 :: proc(b: []u8, at: int, v: int) { b[at], b[at + 1] = u8(v), u8(v >> 8) }
+	tag := win.IO_REPARSE_TAG_MOUNT_POINT
+	for i in 0 ..< 4 do buf[i] = u8(tag >> (8 * uint(i)))
+	put16(buf, 4, data_len)
+	put16(buf, 8, 0)                 // substitute name offset
+	put16(buf, 10, sub_b)
+	put16(buf, 12, sub_b + 2)        // print name offset
+	put16(buf, 14, print_b)
+	for ch, i in subst do put16(buf, 16 + i * 2, int(ch))
+	for ch, i in print do put16(buf, 16 + sub_b + 2 + i * 2, int(ch))
+
+	wlink := win.utf8_to_wstring(link)
+	if !win.CreateDirectoryW(wlink, nil) do return false
+	h := win.CreateFileW(wlink, win.GENERIC_WRITE, 0, nil, win.OPEN_EXISTING, win.FILE_FLAG_BACKUP_SEMANTICS | win.FILE_FLAG_OPEN_REPARSE_POINT, nil)
+	if h == win.INVALID_HANDLE_VALUE {
+		win.RemoveDirectoryW(wlink)
+		return false
+	}
+	got: win.DWORD
+	ok := win.DeviceIoControl(h, win.FSCTL_SET_REPARSE_POINT, raw_data(buf), win.DWORD(len(buf)), nil, 0, &got, nil)
+	win.CloseHandle(h)
+	if !ok do win.RemoveDirectoryW(wlink)
+	return bool(ok)
+}
+
+// Where a junction / directory symlink points (temp); ok = false for anything else.
+dir_link_target :: proc(path: string) -> (target: string, ok: bool) {
+	wpath := win.utf8_to_wstring(path)
+	attr := win.GetFileAttributesW(wpath)
+	if attr == win.INVALID_FILE_ATTRIBUTES || attr & win.FILE_ATTRIBUTE_REPARSE_POINT == 0 do return
+	FILE_READ_ATTRIBUTES :: 0x80
+	h := win.CreateFileW(wpath, FILE_READ_ATTRIBUTES, win.FILE_SHARE_READ | win.FILE_SHARE_WRITE | win.FILE_SHARE_DELETE, nil, win.OPEN_EXISTING, win.FILE_FLAG_BACKUP_SEMANTICS | win.FILE_FLAG_OPEN_REPARSE_POINT, nil)
+	if h == win.INVALID_HANDLE_VALUE do return
+	defer win.CloseHandle(h)
+	buf := make([]u8, win.MAXIMUM_REPARSE_DATA_BUFFER_SIZE, context.temp_allocator)
+	got: win.DWORD
+	if !win.DeviceIoControl(h, win.FSCTL_GET_REPARSE_POINT, nil, 0, raw_data(buf), win.DWORD(len(buf)), &got, nil) || got < 16 do return
+	get16 :: proc(b: []u8, at: int) -> int { return int(b[at]) | int(b[at + 1]) << 8 }
+	tag := win.DWORD(get16(buf, 0) | get16(buf, 2) << 16)
+	base: int
+	switch tag {
+	case win.IO_REPARSE_TAG_MOUNT_POINT: base = 16
+	case win.IO_REPARSE_TAG_SYMLINK:     base = 20 // + Flags
+	case: return
+	}
+	off, n := get16(buf, 8), get16(buf, 10)
+	if base + off + n > int(got) do return
+	w := make([]u16, n / 2, context.temp_allocator)
+	for i in 0 ..< len(w) do w[i] = u16(get16(buf, base + off + i * 2))
+	s, cerr := win.utf16_to_utf8(w, context.temp_allocator)
+	if cerr != nil do return
+	if strings.has_prefix(s, "\\??\\UNC\\") {
+		s = strings.concatenate({"\\\\", s[8:]}, context.temp_allocator)
+	} else if strings.has_prefix(s, "\\??\\") {
+		s = s[4:]
+	}
+	return s, true
+}
+
+// Removes a junction / directory symlink only (never a real folder; the target is untouched).
+dir_unlink :: proc(path: string) -> bool {
+	if _, ok := dir_link_target(path); !ok do return false
+	return bool(win.RemoveDirectoryW(win.utf8_to_wstring(path)))
+}
+
+// Presses a key combination in the foreground window, Qt / menu style: "F10", "Ctrl+P", "Ctrl+,",
+// "Shift+Alt+F1", "Esc", "=", "Ctrl++" (the plus key). false = a key it doesn't know.
+send_keys :: proc(seq: string) -> bool {
+	seq := strings.trim_space(seq)
+	if len(seq) >= 2 && seq[0] == '"' && seq[len(seq) - 1] == '"' do seq = seq[1:len(seq) - 1]
+	if seq == "" do return false
+	last := seq
+	rest := ""
+	if strings.has_suffix(seq, "++") {
+		last, rest = "+", seq[:len(seq) - 2]
+	} else if i := strings.last_index_byte(seq, '+'); i > 0 {
+		last, rest = seq[i + 1:], seq[:i]
+	}
+	if SendInput == nil || MapVirtualKeyW == nil || VkKeyScanW == nil do return false
+	vk, shift, ok := key_vk(last)
+	if !ok do return false
+	mods := make([dynamic]u16, context.temp_allocator)
+	if shift do append(&mods, u16(win.VK_SHIFT))
+	for m in strings.split(rest, "+", context.temp_allocator) {
+		switch ascii_lower(strings.trim_space(m), context.temp_allocator) {
+		case "": // no modifiers / "Ctrl++" leaves an empty piece
+		case "ctrl", "control": append(&mods, u16(win.VK_CONTROL))
+		case "shift":           append(&mods, u16(win.VK_SHIFT))
+		case "alt":             append(&mods, u16(win.VK_MENU))
+		case "meta", "win":     append(&mods, u16(win.VK_LWIN))
+		case:                   return false
+		}
+	}
+	inputs := make([dynamic]win.INPUT, context.temp_allocator)
+	press :: proc(list: ^[dynamic]win.INPUT, vk: u16, up: bool) {
+		in_: win.INPUT
+		in_.type = .KEYBOARD
+		in_.ki.wVk = vk
+		in_.ki.wScan = u16(MapVirtualKeyW(u32(vk), 0)) // MAPVK_VK_TO_VSC: apps that read scan codes
+		if up do in_.ki.dwFlags = 0x0002 // KEYEVENTF_KEYUP
+		append(list, in_)
+	}
+	for m in mods do press(&inputs, m, false)
+	press(&inputs, vk, false)
+	press(&inputs, vk, true)
+	#reverse for m in mods do press(&inputs, m, true)
+	return SendInput(u32(len(inputs)), raw_data(inputs), size_of(win.INPUT)) == u32(len(inputs))
+}
+
+// Virtual key of one key name ("F10", "Esc", "P", ","); shift = the character needs Shift.
+key_vk :: proc(name: string) -> (vk: u16, shift: bool, ok: bool) {
+	n := ascii_lower(strings.trim_space(name), context.temp_allocator)
+	if len(n) >= 2 && n[0] == 'f' {
+		if num, num_ok := strconv.parse_int(n[1:]); num_ok && num >= 1 && num <= 24 do return u16(win.VK_F1 + num - 1), false, true
+	}
+	switch n {
+	case "esc", "escape":         return u16(win.VK_ESCAPE), false, true
+	case "tab":                   return u16(win.VK_TAB), false, true
+	case "space":                 return u16(win.VK_SPACE), false, true
+	case "enter", "return":       return u16(win.VK_RETURN), false, true
+	case "backspace":             return u16(win.VK_BACK), false, true
+	case "del", "delete":         return u16(win.VK_DELETE), false, true
+	case "ins", "insert":         return u16(win.VK_INSERT), false, true
+	case "home":                  return u16(win.VK_HOME), false, true
+	case "end":                   return u16(win.VK_END), false, true
+	case "pgup", "pageup":        return u16(win.VK_PRIOR), false, true
+	case "pgdown", "pagedown":    return u16(win.VK_NEXT), false, true
+	case "left":                  return u16(win.VK_LEFT), false, true
+	case "right":                 return u16(win.VK_RIGHT), false, true
+	case "up":                    return u16(win.VK_UP), false, true
+	case "down":                  return u16(win.VK_DOWN), false, true
+	case "print", "printscreen":  return u16(win.VK_SNAPSHOT), false, true
+	case "pause":                 return u16(win.VK_PAUSE), false, true
+	}
+	if len(name) == 1 {
+		r := VkKeyScanW(u16(name[0]))
+		if r == -1 do return 0, false, false
+		return u16(r) & 0xFF, (u16(r) >> 8) & 1 != 0, true
+	}
+	return 0, false, false
 }
 
 // SetForegroundWindow is refused unless we share input with the current foreground

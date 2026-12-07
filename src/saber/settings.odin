@@ -65,6 +65,7 @@ Settings :: struct {
 	plugin_dirs: string, // extra plugin folders, ';'-separated, relative to the exe; APP/plugins always loads
 	save_mode:   Save_Mode,
 	autostart_app: string, // apps .toml file name launched once per sign-in (Autorun / Shell modes)
+	guide_gamebar: bool, // the Xbox button may open Windows' Game Bar (off: Saber turns that off while it runs)
 	shell_startup: bool, // as the account shell, start the sign-in programs Explorer would (Run keys, Startup folders)
 	banner_backdrop: int, // Home: vignette behind a live 3DS banner, 0 (off) .. BANNER_BACKDROP_MAX
 	home_per_row: int, // Home: games per row before wrapping into a grid (0 = unlimited: one carousel row)
@@ -88,6 +89,7 @@ settings_load :: proc(path: string) -> Settings {
 		ini_str(text, "plugins_off", &s.plugins_off)
 		s.online_mode = ini_bool(text, "online", false)
 		s.shell_startup = ini_bool(text, "shell_startup", true)
+		s.guide_gamebar = ini_bool(text, "guide_gamebar", false)
 		if v, found := ini_get(text, "ignore_drives"); found {
 			for ch in transmute([]u8)v do if c := upper_byte(ch); c >= 'A' && c <= 'Z' do s.ignore_drives |= 1 << u32(c - 'A')
 		}
@@ -126,7 +128,7 @@ settings_load :: proc(path: string) -> Settings {
 
 settings_save :: proc(path: string, s: Settings) {
 	text := fmt.tprintf(
-		"[saber]\nlaunch_mode=%s\nui_theme=%s\nui_shaders=%s\nbkg=%s\nbgm=%s\nfont=%s\nvolume=%.2f\nbkg_opacity=%.2f\nonline=%d\nplugins_off=%s\nplugin_dirs=%s\nignore_drives=%s\nsave_states=%s\nshell_startup=%d\nautostart_app=%s\nhome_per_row=%d\nbanner_backdrop=%d\nhidden_tabs=%s\nbkg_auto=%s\nbkg_auto_period=%s\nbkg_auto_seen=%s\nbgm_auto=%s\nbgm_auto_period=%s\nbgm_auto_seen=%s\n",
+		"[saber]\nlaunch_mode=%s\nui_theme=%s\nui_shaders=%s\nbkg=%s\nbgm=%s\nfont=%s\nvolume=%.2f\nbkg_opacity=%.2f\nonline=%d\nplugins_off=%s\nplugin_dirs=%s\nignore_drives=%s\nsave_states=%s\nshell_startup=%d\nguide_gamebar=%d\nautostart_app=%s\nhome_per_row=%d\nbanner_backdrop=%d\nhidden_tabs=%s\nbkg_auto=%s\nbkg_auto_period=%s\nbkg_auto_seen=%s\nbgm_auto=%s\nbgm_auto_period=%s\nbgm_auto_seen=%s\n",
 		LAUNCH_MODE_KEYS[s.launch_mode],
 		s.ui_theme,
 		s.ui_shaders,
@@ -141,6 +143,7 @@ settings_save :: proc(path: string, s: Settings) {
 		drive_letters(s.ignore_drives),
 		SAVE_MODE_KEYS[s.save_mode],
 		int(s.shell_startup),
+		int(s.guide_gamebar),
 		s.autostart_app,
 		s.home_per_row,
 		s.banner_backdrop,
@@ -553,6 +556,7 @@ Settings_Row :: enum {
 	Wallpaper_Opacity,
 	Font,
 	Online_Mode,
+	Xbox_Button,
 	Ignored_Drives,
 	Visible_Tabs,
 	Emulation,
@@ -587,6 +591,11 @@ settings_change :: proc(row: Settings_Row, step: int) {
 		sfx_click()
 	case .Font:        cycle_font(fwd)
 	case .Online_Mode: set_online_mode(!app.settings.online_mode)
+	case .Xbox_Button:
+		app.settings.guide_gamebar = !app.settings.guide_gamebar
+		gamebar_guide_block(!app.settings.guide_gamebar)
+		save_settings()
+		sfx_click()
 	case .Volume:
 		if step == 0 do return
 		set_volume(app.settings.volume + f32(step) * 0.05)
@@ -732,6 +741,7 @@ SETTINGS_HELP := [Settings_Row]string {
 	.Volume      = "Background music level.",
 	.Wallpaper_Opacity = "How strongly the wallpaper shows through the dark shading. 50% is the default.",
 	.Font        = "Bundled fonts from APP/assets/fonts, then Windows fonts.",
+	.Xbox_Button = "Saber: the Xbox button only opens Saber's menu (Windows' Game Bar is kept off it while Saber runs). Game Bar: Windows opens Game Bar too.",
 	.Online_Mode = "Lets plugins use the internet (e.g. cover downloads). Turning it off stops all online activity at once.",
 	.Ignored_Drives = "Hard drives (besides the system drive) that are never scanned for games.",
 	.Visible_Tabs = "Choose which tabs show in the header. Settings is always visible.",
@@ -814,6 +824,7 @@ draw_settings :: proc(w, h: f32) {
 			d = draw_stepper(val, app.settings.bgm != "" ? filepath.stem(app.settings.bgm) : "None", index_of_name(theme.bgm_files[:], app.settings.bgm), len(theme.bgm_files), focused)
 		case .Font: d = draw_stepper(val, ui_font_name, max(index_of_font(app.settings.font), 0), len(font_choices), focused)
 		case .Online_Mode: d = draw_stepper(val, app.settings.online_mode ? "On" : "Off", app.settings.online_mode ? 1 : 0, 2, focused)
+		case .Xbox_Button: d = draw_stepper(val, app.settings.guide_gamebar ? "Game Bar" : "Saber", app.settings.guide_gamebar ? 1 : 0, 2, focused)
 		case .Volume:
 			if draw_slider(val, &app.settings.volume, focused, 1) {
 				if theme.has_music do rl.SetMusicVolume(theme.music, app.settings.volume)
