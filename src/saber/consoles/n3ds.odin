@@ -1,4 +1,4 @@
-package saber
+package consoles
 
 import "core:math"
 import "core:math/linalg"
@@ -276,42 +276,25 @@ n3ds_card_image :: proc(smdh: []byte) -> (rl.Image, bool) {
 	return img, true
 }
 
-// A 3DS ROM's Game: SMDH title / publisher / icon when the ROM is decrypted, else the file name.
-n3ds_game :: proc(fi: os.File_Info, label: string) -> Game {
-	serial, title, publisher: string
-	art: rl.Image
-	if f, err := os.open(fi.fullpath); err == nil {
-		defer os.close(f)
-		if r, ok := n3ds_open(f); ok {
-			serial = r.product
-			if r.icon[1] >= 0x36C0 {
-				smdh := make([]byte, 0x36C0, context.temp_allocator)
-				if n, _ := os.read_at(f, smdh, r.icon[0]); n == len(smdh) && string(smdh[:4]) == "SMDH" {
-					title = n3ds_smdh_text(smdh, 1, 0, context.temp_allocator)
-					if title == "" do title = n3ds_smdh_text(smdh, 0, 0, context.temp_allocator)
-					publisher = n3ds_smdh_text(smdh, 1, 2, context.temp_allocator)
-					art, _ = n3ds_card_image(smdh)
-				}
-			}
+// What a 3DS ROM says about itself (temp strings; art is an RGBA card image to unload, data = nil
+// when none): product code, SMDH title / publisher / icon. All empty when the ROM is encrypted.
+n3ds_rom_info :: proc(path: string) -> (serial, title, publisher: string, art: rl.Image) {
+	f, err := os.open(path)
+	if err != nil do return
+	defer os.close(f)
+	r, ok := n3ds_open(f)
+	if !ok do return
+	serial = r.product
+	if r.icon[1] >= 0x36C0 {
+		smdh := make([]byte, 0x36C0, context.temp_allocator)
+		if n, _ := os.read_at(f, smdh, r.icon[0]); n == len(smdh) && string(smdh[:4]) == "SMDH" {
+			title = n3ds_smdh_text(smdh, 1, 0, context.temp_allocator)
+			if title == "" do title = n3ds_smdh_text(smdh, 0, 0, context.temp_allocator)
+			publisher = n3ds_smdh_text(smdh, 1, 2, context.temp_allocator)
+			art, _ = n3ds_card_image(smdh)
 		}
 	}
-	g := rom_game(fi, label, .N3DS, serial, hash = false)
-	if title != "" && g.title == rom_display_title(g.rom_name) {
-		delete(g.title)
-		g.title = strings.clone(title)
-	}
-	if publisher != "" do append(&g.info, Meta_Line{strings.clone("Publisher"), strings.clone(publisher)})
-	if art.data != nil {
-		if g.has_box || g.box_img.data != nil {
-			rl.UnloadImage(art) // a cover beside the ROM / from a plugin wins
-		} else if scan_deferred {
-			g.box_img = art
-		} else {
-			g.box, g.has_box = texture_from_image(art)
-			rl.UnloadImage(art)
-		}
-	}
-	return g
+	return
 }
 
 // ---------------------------------------------------------------------------
@@ -2042,20 +2025,6 @@ n3ds_jingle_playing :: proc() -> bool {
 	return false
 }
 
-// The focused 3DS ROM (temp), "" = none.
-@(private = "file")
-n3ds_focused :: proc() -> string {
-	g: ^Game
-	#partial switch app.screen {
-	case .Main:
-		if len(app.drive_games) > 0 do g = &app.drive_games[clamp(app.selected_drive, 0, len(app.drive_games) - 1)]
-	case .Library:
-		if len(app.library_games) > 0 do g = &app.library_games[clamp(app.selected_lib, 0, len(app.library_games) - 1)]
-	}
-	if g == nil || g.platform != .N3DS || g.rom_path == "" do return ""
-	return g.rom_path
-}
-
 @(private = "file")
 slot_of :: proc(path: string) -> ^Bnr_Slot {
 	for &sl in n3ds.slots do if sl.path == path do return &sl
@@ -2065,9 +2034,9 @@ slot_of :: proc(path: string) -> ^Bnr_Slot {
 // Menu scene, before drawing: loads the banners cards asked for (one per frame, the focused one
 // first), drops the ones nobody drew for a while, renders the rest, plays the focused one's
 // jingle. Drawing happens later through n3ds_banner_draw (render textures can't nest in a frame).
-n3ds_update :: proc() {
+// focus = the focused 3DS ROM's path ("" = none), volume = Saber's sound volume (0..1).
+n3ds_update :: proc(focus: string, volume: f32) {
 	dt := rl.GetFrameTime()
-	focus := n3ds_focused()
 	if focus != n3ds.focus {
 		delete(n3ds.focus)
 		n3ds.focus = strings.clone(focus)
@@ -2106,7 +2075,7 @@ n3ds_update :: proc() {
 		if sl.path == focus && b.has_jingle && b.jingle_wait > 0 {
 			b.jingle_wait -= dt
 			if b.jingle_wait <= 0 {
-				rl.SetSoundVolume(b.jingle, clamp(app.settings.volume * 1.4, 0.2, 1))
+				rl.SetSoundVolume(b.jingle, clamp(volume * 1.4, 0.2, 1))
 				rl.PlaySound(b.jingle)
 			}
 		}
@@ -2125,6 +2094,18 @@ n3ds_banner_fade :: proc(path: string) -> f32 {
 @(private = "file")
 vignette_tex: rl.Texture2D
 
+// The same as Saber's ui.odin helpers of these names.
+@(private = "file")
+roundness :: proc(r: rl.Rectangle, px: f32) -> f32 {
+	m := min(r.width, r.height)
+	return m <= 0 ? 0 : min(1, px * 2 / m)
+}
+
+@(private = "file")
+fade_color :: proc(c: rl.Color, a: f32) -> rl.Color {
+	return {c.r, c.g, c.b, u8(f32(c.a) * clamp(a, 0, 1))}
+}
+
 @(private = "file")
 shine: struct {
 	sh:            rl.Shader,
@@ -2133,9 +2114,10 @@ shine: struct {
 }
 
 // Draws a 3DS game's live banner into r (its card / the detail panel); false when it
-// isn't ready (the caller's art stays). vignette < 0: a solid rounded backdrop; else a soft radial
-// shade of that strength (0 = none), the banner floating free over the wallpaper.
-n3ds_banner_draw :: proc(path: string, r: rl.Rectangle, alpha: f32 = 1, vignette: f32 = -1, hot := false) -> bool {
+// isn't ready (the caller's art stays). vignette < 0: a solid rounded backdrop (corner radius
+// `radius` px); else a soft radial shade of that strength (0 = none), the banner floating free over
+// the wallpaper.
+n3ds_banner_draw :: proc(path: string, r: rl.Rectangle, alpha: f32 = 1, vignette: f32 = -1, hot := false, radius: f32 = 14) -> bool {
 	if path == "" || n3ds.failed[path] do return false
 	sl := slot_of(path)
 	if sl == nil {
@@ -2158,7 +2140,7 @@ n3ds_banner_draw :: proc(path: string, r: rl.Rectangle, alpha: f32 = 1, vignette
 	b.fade = min(1, b.fade + rl.GetFrameTime() * 4)
 	a := alpha * b.fade
 	if vignette < 0 {
-		rl.DrawRectangleRounded(r, roundness(r, RADIUS - 4), 6, fade_color(rl.Color{10, 12, 18, 255}, a))
+		rl.DrawRectangleRounded(r, roundness(r, radius), 6, fade_color(rl.Color{10, 12, 18, 255}, a))
 	} else if vignette > 0 {
 		if vignette_tex.id == 0 {
 			img := rl.GenImageGradientRadial(256, 256, 0, {0, 0, 0, 255}, {0, 0, 0, 0})

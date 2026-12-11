@@ -50,5 +50,7 @@ Saber is a free minimal Game Launcher & Frontend with support for running games 
 | Nintendo DS | ➖ | ➖ | ✅ | `.nds` |
 | PlayStation Portable | ❌ | ✅ | ❌ | PC drives can't read real UMDs; burned game discs only |
 | Nintendo 3DS | ➖ | ➖ | ❌ | RetroArch has a core; Saber doesn't load it yet |
+| Xbox | ❌ | ❌ | ✅ | `.iso` / `.xiso` XISO images, played by the xemu app (APPS store); needs your own BIOS + MCPX ROM (Install BIOS card). Full redump images must be converted with extract-xiso |
+| PlayStation Vita | ➖ | ➖ | ✅ | NoNpDrm dumps (`.vpk` / `.zip`, or the same files in a folder), played by the Vita3K app (APPS store), installed into it on first play. Firmware optional for many games (Install BIOS card) |
 
-Only NES, SNES, Game Boy Color and Game Boy Advance ROM loading has been run in the real app; the rest is implemented but untested. RetroArch has no cores for the Switch, PS3, Xbox or later consoles, so they aren't listed.
+Only NES, SNES, Game Boy Color and Game Boy Advance ROM loading has been run in the real app; the rest is implemented but untested (Xbox was tested with Halo through xemu). The Switch, Xbox and PS Vita have no RetroArch cores and are played by external emulator apps (Eden, xemu, Vita3K).

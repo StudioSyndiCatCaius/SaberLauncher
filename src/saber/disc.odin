@@ -5,10 +5,11 @@ import "core:c"
 import "core:fmt"
 import "core:io"
 import "core:os"
-import "core:slice"
 import "core:strings"
 import "core:sync"
 import rl "vendor:raylib"
+import "platforms"
+import "consoles"
 
 // Physical disc access for libretro cores, without dumping first.
 //
@@ -19,14 +20,14 @@ import rl "vendor:raylib"
 // frontend VFS, hence the scheme. `gen` bumps on every disc swap so stale handles fail cleanly.
 // Every other path is passed through to the real filesystem.
 
-// The drive itself is behind disc_<os>.odin: disc_open/close, disc_read_toc_raw,
-// disc_read_full_toc_raw, disc_read_user (2048-byte), disc_read_raw (2352-byte), disc_profile.
+// The drive itself is behind platforms (disc_open/close, disc_read_toc_raw,
+// disc_read_full_toc_raw, disc_read_user (2048-byte), disc_read_raw (2352-byte), disc_profile).
 
 TRACK_MODE_YELLOW_MODE2 :: 0 // full 2352-byte data sectors on most drives
 TRACK_MODE_XA_FORM2 :: 1 // same, for drives that reject YellowMode2
 TRACK_MODE_CDDA :: 2
-RAW_SECTOR :: 2352
-ISO_SECTOR :: 2048
+RAW_SECTOR :: platforms.RAW_SECTOR
+ISO_SECTOR :: platforms.ISO_SECTOR
 VIRTUAL_SCHEME :: "saber-disc"
 
 Cd_Track :: struct {
@@ -53,7 +54,7 @@ Cache_Slot :: struct {
 Cd_Reader :: struct {
 	lock:   sync.Mutex, // cores may read from their own CD thread
 	letter: u8,
-	handle: Disc_Handle,
+	handle: platforms.Disc_Handle,
 	opened: bool, // handle is open
 	gen:    int,
 	ok:     bool,
@@ -67,9 +68,9 @@ Cd_Reader :: struct {
 
 cd: Cd_Reader
 
-cd_read_toc :: proc(h: Disc_Handle) -> (toc: Cd_Toc, ok: bool) {
+cd_read_toc :: proc(h: platforms.Disc_Handle) -> (toc: Cd_Toc, ok: bool) {
 	raw: [4 + 100 * 8]u8
-	if !disc_read_toc_raw(h, raw[:]) do return
+	if !platforms.disc_read_toc_raw(h, raw[:]) do return
 	first, last := int(raw[2]), int(raw[3])
 	n := last - first + 1
 	if n <= 0 || n > 99 do return
@@ -95,7 +96,7 @@ cd_open :: proc(letter: u8, iso := false) -> (path: string, ok: bool) {
 	cd_close_locked()
 	cd.letter = letter
 	cd.gen += 1
-	cd.handle, cd.opened = disc_open(letter)
+	cd.handle, cd.opened = platforms.disc_open(letter)
 	if !cd.opened do return "", false
 	cd.toc = {}
 	if iso {
@@ -104,13 +105,13 @@ cd_open :: proc(letter: u8, iso := false) -> (path: string, ok: bool) {
 		cd.toc, ok = cd_read_toc(cd.handle)
 	}
 	if !ok {
-		disc_close(cd.handle)
+		platforms.disc_close(cd.handle)
 		cd.opened = false
 		return "", false
 	}
 	for &s in cd.cache do s.block = -1
 	cd.iso = iso
-	cd.cooked = !iso && disc_profile(cd.handle) >= 0x10
+	cd.cooked = !iso && platforms.disc_profile(cd.handle) >= 0x10
 	if cd.cooked do retro_log_line("[disc] DVD/BD medium: synthesizing raw sectors from 2048-byte reads")
 	if iso do retro_log_line("[disc] %c: as .iso, %d sectors", letter, cd.toc.leadout)
 	else do cd.cue = cd_cue_text(&cd.toc, fmt.tprintf("disc%d.bin", cd.gen))
@@ -131,9 +132,9 @@ cd_cue_text :: proc(toc: ^Cd_Toc, bin_name: string) -> string {
 }
 
 // The ISO9660 volume space size in 2048-byte sectors (primary volume descriptor, sector 16).
-iso_volume_sectors :: proc(h: Disc_Handle) -> (sectors: int, ok: bool) {
+iso_volume_sectors :: proc(h: platforms.Disc_Handle) -> (sectors: int, ok: bool) {
 	pvd: [ISO_SECTOR]u8
-	if !disc_read_user(h, 16, pvd[:]) || string(pvd[1:6]) != "CD001" do return
+	if !platforms.disc_read_user(h, 16, pvd[:]) || string(pvd[1:6]) != "CD001" do return
 	sectors = int(u32(pvd[80]) | u32(pvd[81]) << 8 | u32(pvd[82]) << 16 | u32(pvd[83]) << 24)
 	return sectors, sectors > 16
 }
@@ -145,7 +146,7 @@ cd_close :: proc() {
 }
 
 cd_close_locked :: proc() {
-	if cd.opened do disc_close(cd.handle)
+	if cd.opened do platforms.disc_close(cd.handle)
 	cd.opened = false
 	cd.ok = false
 	cd.iso = false
@@ -176,8 +177,8 @@ cd_fill :: proc(slot: ^Cache_Slot, block: int) {
 	end := min(first + CACHE_BLOCK, cd.toc.leadout)
 	if cd.iso {
 		n := end - first
-		if !disc_read_user(cd.handle, first, slot.data[:n * ISO_SECTOR]) {
-			retro_log_line("[disc] read of %d sectors at LBA %d failed (error %d)", n, first, disc_last_error())
+		if !platforms.disc_read_user(cd.handle, first, slot.data[:n * ISO_SECTOR]) {
+			retro_log_line("[disc] read of %d sectors at LBA %d failed (error %d)", n, first, platforms.last_error())
 			runtime.mem_zero(&slot.data[0], n * ISO_SECTOR)
 		}
 		return
@@ -188,7 +189,7 @@ cd_fill :: proc(slot: ^Cache_Slot, block: int) {
 // n (<= CACHE_BLOCK) raw 2352-byte sectors at lba, split where the track mode changes; shared by
 // the live reader and the installer (install.odin). Unreadable runs are zero-filled.
 // Returns the first LBA that couldn't be read, or -1.
-cd_read_sectors :: proc(h: Disc_Handle, toc: ^Cd_Toc, cooked: bool, first, n: int, dst: []u8) -> (bad: int) {
+cd_read_sectors :: proc(h: platforms.Disc_Handle, toc: ^Cd_Toc, cooked: bool, first, n: int, dst: []u8) -> (bad: int) {
 	bad = -1
 	end := first + n
 	for lba := first; lba < end; {
@@ -207,13 +208,13 @@ cd_read_sectors :: proc(h: Disc_Handle, toc: ^Cd_Toc, cooked: bool, first, n: in
 			// drives disagree on which mode returns raw data sectors; alternate between both
 			try_mode := mode
 			if mode != TRACK_MODE_CDDA do try_mode = attempt % 2 == 0 ? TRACK_MODE_YELLOW_MODE2 : TRACK_MODE_XA_FORM2
-			if disc_read_raw(h, lba, count, try_mode, out) {
+			if platforms.disc_read_raw(h, lba, count, try_mode, out) {
 				ok = true
 				break
 			}
 		}
 		if !ok {
-			retro_log_line("[disc] raw read of %d sectors at LBA %d failed (error %d)", count, lba, disc_last_error())
+			retro_log_line("[disc] raw read of %d sectors at LBA %d failed (error %d)", count, lba, platforms.last_error())
 			runtime.mem_zero(&out[0], count * RAW_SECTOR)
 			if bad < 0 do bad = lba
 		}
@@ -224,11 +225,11 @@ cd_read_sectors :: proc(h: Disc_Handle, toc: ^Cd_Toc, cooked: bool, first, n: in
 
 // Reads n user-data sectors and wraps each in a Mode 2 Form 1 frame (sync, MSF header, XA subheader).
 // EDC/ECC are left zero; the cores don't check them. false = the read failed (zeros instead).
-cd_fill_cooked :: proc(h: Disc_Handle, lba, n: int, dst: []u8) -> bool {
+cd_fill_cooked :: proc(h: platforms.Disc_Handle, lba, n: int, dst: []u8) -> bool {
 	user: [CACHE_BLOCK * ISO_SECTOR]u8
-	ok := disc_read_user(h, lba, user[:n * ISO_SECTOR])
+	ok := platforms.disc_read_user(h, lba, user[:n * ISO_SECTOR])
 	if !ok {
-		retro_log_line("[disc] read of %d sectors at LBA %d failed (error %d)", n, lba, disc_last_error())
+		retro_log_line("[disc] read of %d sectors at LBA %d failed (error %d)", n, lba, platforms.last_error())
 		runtime.mem_zero(&user[0], n * ISO_SECTOR)
 	}
 	bcd :: proc(v: int) -> u8 {return u8(v / 10 << 4 | v % 10)}
@@ -559,55 +560,13 @@ vfs_closedir :: proc "c" (dirstream: rawptr) -> c.int {
 // file straight from the ISO9660 filesystem of the raw volume.
 
 iso_read_root_file :: proc(letter: u8, name: string, max_size := 64 * 1024, allocator := context.allocator) -> (data: []byte, ok: bool) {
-	h, opened := disc_open(letter)
+	h, opened := platforms.disc_open(letter)
 	if !opened do return
-	defer disc_close(h)
+	defer platforms.disc_close(h)
 	read :: proc(ctx: rawptr, lba: u32, buf: []byte) -> bool {
-		return disc_read_user((^Disc_Handle)(ctx)^, int(lba), buf)
+		return platforms.disc_read_user((^platforms.Disc_Handle)(ctx)^, int(lba), buf)
 	}
-	return iso_find_file(read, &h, name, max_size, allocator)
-}
-
-// A file of an ISO9660 filesystem by its path ("SYSTEM.CNF", "PS3_GAME/PARAM.SFO");
-// `read` fetches whole 2048-byte user sectors starting at lba.
-iso_find_file :: proc(read: proc(ctx: rawptr, lba: u32, buf: []byte) -> bool, h: rawptr, path: string, max_size: int, allocator := context.allocator) -> (data: []byte, ok: bool) {
-	le32 :: proc(b: []byte) -> u32 {return u32(b[0]) | u32(b[1]) << 8 | u32(b[2]) << 16 | u32(b[3]) << 24}
-
-	pvd: [ISO_SECTOR]byte
-	if !read(h, 16, pvd[:]) || string(pvd[1:6]) != "CD001" do return
-	root := pvd[156:]
-	dir_lba, dir_len := le32(root[2:]), le32(root[10:])
-	rest := path
-	for part in strings.split_iterator(&rest, "/") {
-		last := len(rest) == 0
-		if dir_len == 0 || dir_len > 1024 * 1024 do return
-		dir := make([]byte, (int(dir_len) + ISO_SECTOR - 1) / ISO_SECTOR * ISO_SECTOR, context.temp_allocator)
-		if !read(h, dir_lba, dir) do return
-		found := false
-		for i := 0; i < int(dir_len); {
-			n := int(dir[i])
-			if n == 0 { // records never cross a sector boundary
-				i = (i / ISO_SECTOR + 1) * ISO_SECTOR
-				continue
-			}
-			if i + 33 > len(dir) do break
-			id := string(dir[i + 33:][:min(int(dir[i + 32]), len(dir) - i - 33)])
-			if semi := strings.index_byte(id, ';'); semi >= 0 do id = id[:semi]
-			is_dir := dir[i + 25] & 2 != 0
-			if eq_fold(id, part) && is_dir != last {
-				dir_lba, dir_len = le32(dir[i + 2:]), le32(dir[i + 10:])
-				found = true
-				break
-			}
-			i += n
-		}
-		if !found do return
-	}
-	size := int(dir_len)
-	if size > max_size do return
-	buf := make([]byte, (size + ISO_SECTOR - 1) / ISO_SECTOR * ISO_SECTOR, context.temp_allocator)
-	if size > 0 && !read(h, dir_lba, buf) do return
-	return slice.clone(buf[:size], allocator), true
+	return consoles.iso_find_file(read, &h, name, max_size, allocator)
 }
 
 // ---------------------------------------------------------------------------
@@ -615,10 +574,10 @@ iso_find_file :: proc(read: proc(ctx: rawptr, lba: u32, buf: []byte) -> bool, h:
 
 // true for CD-R/RW, DVD±R/RW/RAM, BD-R/RE; false for pressed (ROM) discs or when unknown.
 disc_is_recordable :: proc(letter: u8) -> bool {
-	h, opened := disc_open(letter)
+	h, opened := platforms.disc_open(letter)
 	if !opened do return false
-	defer disc_close(h)
-	profile := disc_profile(h)
+	defer platforms.disc_close(h)
+	profile := platforms.disc_profile(h)
 	switch profile {
 	case 0x0000, 0x0008, 0x0010, 0x0040: return false // none, CD-ROM, DVD-ROM, BD-ROM
 	}
@@ -639,7 +598,7 @@ DC_SESSION_GAP :: 11400 // session 1 lead-out (6750) + session 2 lead-in (4500) 
 DC_RIP_CHUNK :: 32      // sectors per read while copying
 
 // IP.BIN's user data, from a raw sector of the disc's last data track.
-dc_read_ip :: proc(h: Disc_Handle, toc: ^Cd_Toc) -> (ip: [256]u8, ok: bool) {
+dc_read_ip :: proc(h: platforms.Disc_Handle, toc: ^Cd_Toc) -> (ip: [256]u8, ok: bool) {
 	lba := -1
 	for ti in 0 ..< toc.count do if !toc.tracks[ti].audio do lba = toc.tracks[ti].lba
 	if lba < 0 do return
@@ -651,18 +610,18 @@ dc_read_ip :: proc(h: Disc_Handle, toc: ^Cd_Toc) -> (ip: [256]u8, ok: bool) {
 	return ip, string(ip[:15]) == "SEGA SEGAKATANA"
 }
 
-dc_raw_read :: proc(h: Disc_Handle, lba: int, out: []u8) -> bool {
+dc_raw_read :: proc(h: platforms.Disc_Handle, lba: int, out: []u8) -> bool {
 	for mode in ([]u32{TRACK_MODE_YELLOW_MODE2, TRACK_MODE_XA_FORM2}) {
-		if disc_read_raw(h, lba, 1, mode, out) do return true
+		if platforms.disc_read_raw(h, lba, 1, mode, out) do return true
 	}
 	return false
 }
 
 // A burned Dreamcast CD-R in `letter` becomes a Main-screen game.
 dc_disc_game :: proc(letter: rune, label: string) -> (Game, bool) {
-	h, opened := disc_open(u8(letter))
+	h, opened := platforms.disc_open(u8(letter))
 	if !opened do return {}, false
-	defer disc_close(h)
+	defer platforms.disc_close(h)
 	toc, toc_ok := cd_read_toc(h)
 	if !toc_ok do return {}, false
 	ip, ok := dc_read_ip(h, &toc)
@@ -686,9 +645,9 @@ dc_disc_game :: proc(letter: rune, label: string) -> (Game, bool) {
 // (the game is in the high-density area, beyond what PC drives can read).
 dc_is_gdrom :: proc(letter: rune) -> bool {
 	for name in ([]string{"ABSTRACT.TXT", "BIBLIOGR.TXT"}) {
-		if !os.exists(drive_path(letter, name)) do return false
+		if !os.exists(platforms.drive_path(letter, name)) do return false
 	}
-	data, err := os.read_entire_file(drive_path(letter, "COPYRIGH.TXT"), context.temp_allocator)
+	data, err := os.read_entire_file(platforms.drive_path(letter, "COPYRIGH.TXT"), context.temp_allocator)
 	return err == nil && strings.contains(string(data), "SEGA")
 }
 
@@ -702,9 +661,9 @@ Dc_Track :: struct {
 }
 
 // track number -> session number, from the drive's full TOC
-dc_read_sessions :: proc(h: Disc_Handle) -> (of_track: [100]u8, ok: bool) {
+dc_read_sessions :: proc(h: platforms.Disc_Handle) -> (of_track: [100]u8, ok: bool) {
 	raw: [4 + 300 * 11]u8
-	got, read_ok := disc_read_full_toc_raw(h, raw[:])
+	got, read_ok := platforms.disc_read_full_toc_raw(h, raw[:])
 	if !read_ok || got < 4 do return
 	n := ((int(raw[0]) << 8 | int(raw[1])) + 2 - 4) / 11 // length field excludes itself
 	for i in 0 ..< n {
@@ -719,7 +678,7 @@ dc_read_sessions :: proc(h: Disc_Handle) -> (of_track: [100]u8, ok: bool) {
 // Track lengths and sessions. A track ends where the next one starts; the last track of a
 // session ends DC_SESSION_GAP sectors before the next session, which is exactly where Flycast's
 // cue parser puts that session, so every sector keeps its real address. Caller deletes.
-dc_layout :: proc(h: Disc_Handle, toc: ^Cd_Toc) -> []Dc_Track {
+dc_layout :: proc(h: platforms.Disc_Handle, toc: ^Cd_Toc) -> []Dc_Track {
 	sessions, has_sessions := dc_read_sessions(h)
 	session_of :: proc(s: ^[100]u8, has: bool, track: int) -> int {
 		return has && track < 100 ? max(int(s[track]), 1) : 1
@@ -747,7 +706,7 @@ dc_cache_root :: proc() -> string {
 dc_prepare :: proc(g: ^Game) -> (cue_path: string, ok: bool, err: string) {
 	if g.gdrom do return "", false, "Pressed Dreamcast GD-ROMs can't be read by PC drives; only burned self-boot CD-Rs play"
 	letter := g.disc_letter
-	vol, present := volume_serial(letter)
+	vol, present := platforms.volume_serial(letter)
 	if !present do return "", false, fmt.tprintf("No disc in %c:", letter)
 	dir := path_join({dc_cache_root(), fmt.tprintf("%08X", vol)})
 	cue := path_join({dir, "disc.cue"})
@@ -761,9 +720,9 @@ dc_prepare :: proc(g: ^Game) -> (cue_path: string, ok: bool, err: string) {
 	}
 	os.make_directory_all(dir)
 
-	h, opened := disc_open(letter)
+	h, opened := platforms.disc_open(letter)
 	if !opened do return "", false, fmt.tprintf("Couldn't read the disc in %c:", letter)
-	defer disc_close(h)
+	defer platforms.disc_close(h)
 	Draw :: struct {
 		g:    ^Game,
 		last: f64,
@@ -789,7 +748,7 @@ Rip_Progress :: #type proc(data: rawptr, done, total: int) -> bool
 
 // Copies a Dreamcast CD-R into `dir` as trackNN.bin files + disc.cue; returns the .cue path.
 // strict: an unreadable sector fails the copy (installs) instead of being zero-filled (play cache).
-dc_rip :: proc(h: Disc_Handle, dir: string, progress: Rip_Progress, data: rawptr, strict: bool) -> (cue_path: string, ok: bool, err: string) {
+dc_rip :: proc(h: platforms.Disc_Handle, dir: string, progress: Rip_Progress, data: rawptr, strict: bool) -> (cue_path: string, ok: bool, err: string) {
 	toc, toc_ok := cd_read_toc(h)
 	if !toc_ok do return "", false, "Couldn't read the disc's table of contents"
 	tracks := dc_layout(h, &toc)
@@ -848,7 +807,7 @@ dc_rip :: proc(h: Disc_Handle, dir: string, progress: Rip_Progress, data: rawptr
 copy_draw_progress :: proc(g: ^Game, msg: string, t: f32) -> bool {
 	input_poll()
 	if input.cancel || rl.IsKeyPressed(.ESCAPE) || (rl.WindowShouldClose() && !app.in_shell) do return false
-	keep_fullscreen()
+	platforms.keep_fullscreen()
 	w := f32(rl.GetScreenWidth())
 	h := f32(rl.GetScreenHeight())
 	rl.BeginDrawing()
@@ -874,62 +833,10 @@ copy_draw_progress :: proc(g: ^Game, msg: string, t: f32) -> bool {
 // booted from there. Its PS3_ISO file records the image (path|size|mtime) the copy came from;
 // another image of the same title replaces it. One copy per title is kept.
 
-PS3_COPY_CHUNK :: 4 * 1024 * 1024
 PS3_MARKER :: "PS3_ISO"
 
-Ps3_Iso_Entry :: struct {
-	rel:  string, // "PS3_GAME/USRDIR/EBOOT.BIN" (heap)
-	dir:  bool,
-	lba:  u32,
-	size: u32,
-	cont: bool, // continues the previous entry's file (ISO9660 multi-extent, files over 4 GB)
-}
-
-// Lists an ISO9660 directory tree. joliet: names are UCS-2 (big endian) from the Joliet
-// descriptor, which keeps their case; games open files case-sensitively and the primary
-// descriptor's names are upper case.
-ps3_iso_list :: proc(f: ^os.File, lba, size: u32, dir: string, joliet: bool, out: ^[dynamic]Ps3_Iso_Entry, depth := 0) -> bool {
-	le32 :: proc(b: []byte) -> u32 {return u32(b[0]) | u32(b[1]) << 8 | u32(b[2]) << 16 | u32(b[3]) << 24}
-	if depth > 32 || size == 0 || size > 16 * 1024 * 1024 do return false
-	buf := make([]byte, (int(size) + ISO_SECTOR - 1) / ISO_SECTOR * ISO_SECTOR)
-	defer delete(buf)
-	if n, e := os.read_at(f, buf, i64(lba) * ISO_SECTOR); e != nil || n != len(buf) do return false
-	prev_multi := false
-	for i := 0; i < int(size); {
-		n := int(buf[i])
-		if n == 0 { // records never cross a sector boundary
-			i = (i / ISO_SECTOR + 1) * ISO_SECTOR
-			continue
-		}
-		if n < 34 || i + n > len(buf) do return false
-		rec := buf[i:][:n]
-		i += n
-		nl := int(rec[32])
-		if 33 + nl > n do return false
-		id := string(rec[33:][:nl])
-		if nl == 1 && (id[0] == 0 || id[0] == 1) do continue // "." and ".."
-		if joliet {
-			sb := strings.builder_make(context.temp_allocator)
-			for k := 0; k + 1 < nl; k += 2 do strings.write_rune(&sb, rune(u16(id[k]) << 8 | u16(id[k + 1])))
-			id = strings.to_string(sb)
-		}
-		if semi := strings.index_byte(id, ';'); semi >= 0 do id = id[:semi]
-		if id == "" || id == "." || id == ".." || strings.contains_any(id, `/\:`) do return false
-		flags := rec[25]
-		rel := dir == "" ? strings.clone(id) : strings.concatenate({dir, "/", id})
-		if flags & 2 != 0 {
-			append(out, Ps3_Iso_Entry{rel = rel, dir = true})
-			if !ps3_iso_list(f, le32(rec[2:]), le32(rec[10:]), rel, joliet, out, depth + 1) do return false
-			prev_multi = false
-			continue
-		}
-		append(out, Ps3_Iso_Entry{rel = rel, lba = le32(rec[2:]), size = le32(rec[10:]), cont = prev_multi})
-		prev_multi = flags & 0x80 != 0
-	}
-	return true
-}
-
 // Extracts the game's .iso (unless already done) and returns its EBOOT.BIN path (heap).
+// The copy itself is consoles.ps3_extract.
 ps3_prepare :: proc(g: ^Game) -> (eboot: string, ok: bool, err: string) {
 	fi, serr := os.stat(g.rom_path, context.temp_allocator)
 	if serr != nil do return "", false, fmt.tprintf("Couldn't find %s", g.rom_path)
@@ -949,90 +856,17 @@ ps3_prepare :: proc(g: ^Game) -> (eboot: string, ok: bool, err: string) {
 		return eboot, true, ""
 	}
 
-	f, oerr := os.open(g.rom_path)
-	if oerr != nil {
-		delete(eboot)
-		return "", false, fmt.tprintf("Couldn't read %s", g.rom_path)
+	progress :: proc(user: rawptr, t: f32) -> bool {
+		return copy_draw_progress((^Game)(user), "Extracting the PS3 image so RPCS3 can boot it (first play only)", t)
 	}
-	defer os.close(f)
-	pvd: [ISO_SECTOR]byte
-	if n, e := os.read_at(f, pvd[:], 16 * ISO_SECTOR); e != nil || n != ISO_SECTOR || string(pvd[1:6]) != "CD001" {
-		delete(eboot)
-		return "", false, "This PS3 image has no ISO9660 file system"
-	}
-	entries: [dynamic]Ps3_Iso_Entry
-	defer {
-		for e in entries do delete(e.rel)
-		delete(entries)
-	}
-	// the Joliet descriptor (escape "%/@", "%/C" or "%/E") when there is one
-	joliet := false
-	for sector in 17 ..< 32 {
-		vd: [ISO_SECTOR]byte
-		if n, e := os.read_at(f, vd[:], i64(sector) * ISO_SECTOR); e != nil || n != ISO_SECTOR || string(vd[1:6]) != "CD001" || vd[0] == 255 do break
-		if vd[0] == 2 && vd[88] == '%' && vd[89] == '/' && (vd[90] == '@' || vd[90] == 'C' || vd[90] == 'E') {
-			pvd = vd
-			joliet = true
-			break
-		}
-	}
-	root := pvd[156:]
-	root_lba := u32(root[2]) | u32(root[3]) << 8 | u32(root[4]) << 16 | u32(root[5]) << 24
-	root_len := u32(root[10]) | u32(root[11]) << 8 | u32(root[12]) << 16 | u32(root[13]) << 24
-	if !ps3_iso_list(f, root_lba, root_len, "", joliet, &entries) {
-		delete(eboot)
-		return "", false, "Couldn't read this PS3 image's file list (damaged image?)"
-	}
-	total: i64
-	for e in entries do total += i64(e.size)
-
-	os.remove_all(dir)
-	os.make_directory_all(dir)
-	buf := make([]byte, PS3_COPY_CHUNK)
-	defer delete(buf)
-	done: i64
-	last := -1.0
-	out: ^os.File
-	fail :: proc(dir: string, out: ^^os.File, eboot: string, why: string) -> (string, bool, string) {
-		if out^ != nil do os.close(out^)
-		out^ = nil
+	why := consoles.ps3_extract(g.rom_path, dir, progress, g)
+	if why == "" && !os.exists(eboot) do why = "This image has no PS3_GAME/USRDIR/EBOOT.BIN (not a PS3 game disc?)"
+	if why == "" && os.write_entire_file(marker, stamp) != nil do why = "Couldn't write the extracted game (disk full?)"
+	if why != "" {
 		os.remove_all(dir)
 		delete(eboot)
 		return "", false, why
 	}
-	for e in entries {
-		if e.dir {
-			os.make_directory_all(tjoin({dir, e.rel}))
-			continue
-		}
-		if !e.cont {
-			if out != nil do os.close(out)
-			o, werr := os.open(tjoin({dir, e.rel}), {.Write, .Create, .Trunc})
-			if werr != nil do return fail(dir, &out, eboot, "Couldn't write the extracted game (disk full?)")
-			out = o
-		}
-		for off: i64 = 0; off < i64(e.size); {
-			n := int(min(i64(len(buf)), i64(e.size) - off))
-			if r, rerr := os.read_at(f, buf[:n], i64(e.lba) * ISO_SECTOR + off); rerr != nil || r != n {
-				return fail(dir, &out, eboot, "Couldn't read the PS3 image (damaged, or the drive was removed)")
-			}
-			if _, werr := os.write(out, buf[:n]); werr != nil {
-				return fail(dir, &out, eboot, "Couldn't write the extracted game (disk full?)")
-			}
-			off += i64(n)
-			done += i64(n)
-			if now := rl.GetTime(); now - last > 0.05 {
-				last = now
-				if !copy_draw_progress(g, "Extracting the PS3 image so RPCS3 can boot it (first play only)", f32(f64(done) / f64(max(total, 1)))) {
-					return fail(dir, &out, eboot, "Cancelled")
-				}
-			}
-		}
-	}
-	if out != nil do os.close(out)
-	out = nil
-	if !os.exists(eboot) do return fail(dir, &out, eboot, "This image has no PS3_GAME/USRDIR/EBOOT.BIN (not a PS3 game disc?)")
-	if os.write_entire_file(marker, stamp) != nil do return fail(dir, &out, eboot, "Couldn't write the extracted game (disk full?)")
 	retro_log_line("[ps3] extracted %s to %s", g.rom_path, dir)
 	return eboot, true, ""
 }

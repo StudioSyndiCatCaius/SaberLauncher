@@ -13,6 +13,7 @@ import "core:strconv"
 import "core:strings"
 import mz "../minizip"
 import rl "vendor:raylib"
+import "platforms"
 
 // Lua plugins: every APP/plugins/<name>/plugin.lua (plus optional icon.png) is run in its own Lua state and must return a table.
 //
@@ -173,14 +174,18 @@ PLUGIN_API := [?]struct {
 	{"Setting", lua_setting},
 	{"Plugins_GetSetting", lua_plugins_get_setting},
 	{"Set_Art", lua_set_art},
+	{"Set_Platform_Icon", lua_set_platform_icon},
 	{"Disc_Games", lua_disc_games},
 	{"Library_Games", lua_library_games},
+	{"Drive_Games", lua_drive_games},
+	{"Set_Box", lua_set_box},
 	{"List_Dir", lua_list_dir},
 	{"Unzip", lua_unzip},
 	{"Online", lua_online},
 	{"Http_Get", lua_http_get},
 	{"Http_Download", lua_http_download},
 	{"Http_Pending", lua_http_pending},
+	{"Ws_Exchange", lua_ws_exchange},
 	{"Register_App", lua_register_app},
 	{"Unregister_App", lua_unregister_app},
 	{"UI_Open", lua_ui_open},
@@ -221,6 +226,10 @@ PLUGIN_API := [?]struct {
 	{"Unlink_Dir", lua_unlink_dir},
 	{"Run", lua_run},
 	{"Run_Status", lua_run_status},
+	{"Ensure_Memory", lua_ensure_memory},
+	{"Set_Env", lua_set_env},
+	{"VirtualCursor_SetEnabled", lua_vcursor_set_enabled},
+	{"VirtualCursor_IsEnabled", lua_vcursor_is_enabled},
 }
 
 lua_set_global_string :: proc(L: ^lua_State, name: cstring, value: string) {
@@ -716,6 +725,9 @@ push_game_table :: proc(L: ^lua_State, g: ^Game) {
 	// folder = a _Saber game on a drive, rom = a ROM file on a drive
 	push_field(L, "kind", g.rom_path != "" ? "rom" : g.platform != .None ? "disc" : "folder")
 	push_rom_fields(L, g)
+	// cover collection (covers.odin): its folder ("" = a disc, none) and the picture shown now ("" = none on disk)
+	push_field(L, "covers", game_covers_dir(g))
+	push_field(L, "box", game_box_on_disk(g))
 }
 
 // ROMs: file = file name without extension, crc = CRC32 hex ("" when not hashed), rom = full path
@@ -984,6 +996,17 @@ plugins_game_action_run :: proc(i: int) -> string {
 //       on_cancel: optional function() -- Cancel picked or dismissed with B
 //
 // Dialogs queue up: a Dialog_Info opened from on_end shows after the process closes.
+//
+// Saber's own messages use the same queue: alert(title, text, level) is an Info dialog with one OK
+// button and no plugin behind it (L = nil), titled with a colored badge: an error, a warning or a
+// note the player should not miss (unlike set_status, it waits until it is dismissed).
+
+Alert_Level :: enum {
+	None,    // a plugin's dialog: titled with the plugin's name
+	Info,
+	Warning,
+	Error,
+}
 
 Plugin_Dialog_Kind :: enum {
 	Info,
@@ -993,7 +1016,8 @@ Plugin_Dialog_Kind :: enum {
 
 Plugin_Dialog :: struct {
 	kind:      Plugin_Dialog_Kind,
-	L:         ^lua_State,
+	L:         ^lua_State,  // nil: one of Saber's own alerts
+	level:     Alert_Level, // alerts: the badge before the title
 	title:     string, // plugin name
 	text:      string,
 	options:   [dynamic]string,
@@ -1020,7 +1044,7 @@ plugin_dialog_open :: proc() -> bool {
 	if len(plugin_dialogs) == 0 do return false
 	if scene != .Channel do return true
 	for d, i in plugin_dialogs {
-		if d.L != chan.L do continue
+		if d.L != chan.L && d.L != nil do continue // Saber's own alerts show over a channel too
 		if i > 0 {
 			ordered_remove(&plugin_dialogs, i)
 			inject_at(&plugin_dialogs, 0, d)
@@ -1052,6 +1076,21 @@ dialog_free :: proc(d: ^Plugin_Dialog) {
 	delete(d.item_idx)
 	delete(d.text)
 	delete(d.title)
+}
+
+// Shows one of Saber's own messages in a dialog with an OK button, after any dialog already up.
+// The same message twice in a row is shown once.
+alert :: proc(title, text: string, level := Alert_Level.Error) {
+	if n := len(plugin_dialogs); n > 0 {
+		last := plugin_dialogs[n - 1]
+		if last.L == nil && last.title == title && last.text == text do return
+	}
+	d := Plugin_Dialog{kind = .Info, level = level, on_select = LUA_NOREF, progress = LUA_NOREF, on_end = LUA_NOREF, items = LUA_NOREF}
+	d.title = strings.clone(title)
+	d.text = strings.clone(text)
+	append(&d.options, strings.clone("OK"))
+	append(&plugin_dialogs, d)
+	if level == .Error do sfx_back()
 }
 
 // Calls the callback `ref` with one argument pushed by `push`; logs Lua errors.
@@ -1175,7 +1214,8 @@ draw_plugin_dialog :: proc(w, h: f32) {
 	switch d.kind {
 	case .Info:
 		draw_info_dialog(d, w, h)
-		draw_hints(w, h, []Hint{{"A", "Select"}, {"B", "Close"}})
+		if d.L == nil do draw_hints(w, h, []Hint{{"A", "OK"}, {"B", "Close"}})
+		else do draw_hints(w, h, []Hint{{"A", "Select"}, {"B", "Close"}})
 	case .Process:
 		draw_process_dialog(d, w, h)
 		draw_hints(w, h, []Hint{{"B", "Cancel"}})
@@ -1229,9 +1269,28 @@ DIALOG_W :: 520
 DIALOG_TEXT :: 17
 DIALOG_LINE :: 24
 
-// Plugin name and the wrapped text; returns the y under them.
+COL_ERROR :: rl.Color{230, 72, 72, 255}
+
+alert_color :: proc(level: Alert_Level) -> rl.Color {
+	#partial switch level {
+	case .Warning: return COL_WARN
+	case .Error:   return COL_ERROR
+	}
+	return COL_ACCENT
+}
+
+// Plugin name (or an alert's badge and title) and the wrapped text; returns the y under them.
 draw_dialog_head :: proc(d: ^Plugin_Dialog, r: rl.Rectangle, lines: []string) -> f32 {
-	draw_t_fit(d.title, r.x + 28, r.y + 26, r.width - 56, 22, COL_ACCENT, false)
+	if d.level != .None {
+		col := alert_color(d.level)
+		c := rl.Vector2{r.x + 28 + 14, r.y + 26 + 12}
+		rl.DrawCircleV(c, 15, col)
+		mark := d.level == .Info ? "i" : "!"
+		draw_t(mark, c.x - measure_t(mark, 22) / 2, c.y - 12, 22, {255, 255, 255, 255})
+		draw_t_fit(d.title, r.x + 28 + 40, r.y + 26, r.width - 56 - 40, 22, col, false)
+	} else {
+		draw_t_fit(d.title, r.x + 28, r.y + 26, r.width - 56, 22, COL_ACCENT, false)
+	}
 	y := r.y + 70
 	for line in lines {
 		draw_t(line, r.x + 28, y, DIALOG_TEXT, COL_TEXT)
@@ -1293,9 +1352,18 @@ wrap_text :: proc(text: string, size, max_w: f32) -> []string {
 // ---------------------------------------------------------------------------
 // Lua globals
 
+// The state's main thread: a dialog opened from a coroutine (a channel's install task) belongs
+// to the channel or plugin that owns it, and its callbacks must not run on a suspended coroutine.
+lua_main_state :: proc(L: ^lua_State) -> ^lua_State {
+	lua_rawgeti(L, LUA_REGISTRYINDEX, 1) // LUA_RIDX_MAINTHREAD
+	m := lua_tothread(L, -1)
+	lua_settop(L, -2)
+	return m != nil ? m : L
+}
+
 dialog_new :: proc(L: ^lua_State, kind: Plugin_Dialog_Kind) -> Plugin_Dialog {
-	d := Plugin_Dialog{kind = kind, L = L, on_select = LUA_NOREF, progress = LUA_NOREF, on_end = LUA_NOREF, items = LUA_NOREF}
-	d.title = strings.clone(lua_owner_name(L))
+	d := Plugin_Dialog{kind = kind, L = lua_main_state(L), on_select = LUA_NOREF, progress = LUA_NOREF, on_end = LUA_NOREF, items = LUA_NOREF}
+	d.title = strings.clone(lua_owner_name(d.L))
 	d.text = strings.clone(lua_string(L, 1))
 	return d
 }
@@ -1397,6 +1465,7 @@ foreign liblua {
 	luaL_loadfilex :: proc(L: ^lua_State, filename: cstring, mode: cstring) -> c.int ---
 	luaL_loadbufferx :: proc(L: ^lua_State, buf: [^]u8, size: c.size_t, name: cstring, mode: cstring) -> c.int ---
 	lua_rawgeti :: proc(L: ^lua_State, idx: c.int, n: i64) -> c.int ---
+	lua_tothread :: proc(L: ^lua_State, idx: c.int) -> ^lua_State ---
 	lua_pcallk :: proc(L: ^lua_State, nargs, nresults, errfunc: c.int, ctx: c.intptr_t, k: rawptr) -> c.int ---
 	lua_callk :: proc(L: ^lua_State, nargs, nresults: c.int, ctx: c.intptr_t, k: rawptr) ---
 	lua_gettop :: proc(L: ^lua_State) -> c.int ---
@@ -1467,7 +1536,7 @@ lua_string :: proc(L: ^lua_State, idx: c.int) -> string {
 // A Lua error outside any pcall ends the process (abort); this at least records why.
 lua_panic_log :: proc "c" (L: ^lua_State) -> c.int {
 	context = runtime.default_context()
-	crash_log_line("Lua panic (%s): %s", lua_owner_name(L), lua_string(L, -1))
+	platforms.crash_log_line("Lua panic (%s): %s", lua_owner_name(L), lua_string(L, -1))
 	return 0
 }
 
@@ -1581,6 +1650,36 @@ lua_exists :: proc "c" (L: ^lua_State) -> c.int {
 	return 1
 }
 
+// Ensure_Memory(mb) -> bool: makes sure Windows can commit `mb` MiB right now (it grows a too-small
+// page file), for a program about to reserve that much in one go (platforms.ensure_commit).
+lua_ensure_memory :: proc "c" (L: ^lua_State) -> c.int {
+	context = runtime.default_context()
+	lua_pushboolean(L, platforms.ensure_commit(int(lua_tonumberx(L, 1, nil))) ? 1 : 0)
+	return 1
+}
+
+// Set_Env(name, value | nil): an environment variable of Saber's, so every program it starts after
+// gets it (nil removes it). Set by an app script, it is undone when that app's session ends
+// (app_script_end), so it reaches only that app.
+lua_set_env :: proc "c" (L: ^lua_State) -> c.int {
+	context = runtime.default_context()
+	name := strings.clone(lua_string(L, 1), context.temp_allocator)
+	if name == "" || strings.contains_rune(name, '=') do return lua_fail(L, "Set_Env: bad name")
+	value, has := "", lua_type(L, 2) > LUA_TNIL
+	if has do value = strings.clone(lua_string(L, 2), context.temp_allocator)
+	if L == app_script.L && app_script.live != "" {
+		seen := false
+		for e in app_script.env do if e.name == name do seen = true
+		if !seen {
+			old, was := os.lookup_env(name, context.temp_allocator)
+			append(&app_script.env, App_Script_Env{strings.clone(name), strings.clone(old), was})
+		}
+	}
+	ok := has ? os.set_env(name, value) == nil : os.unset_env(name)
+	lua_pushboolean(L, ok ? 1 : 0)
+	return 1
+}
+
 lua_rescan_library :: proc "c" (L: ^lua_State) -> c.int {
 	context = runtime.default_context()
 	rescan_library()
@@ -1668,7 +1767,7 @@ lua_send_keys :: proc "c" (L: ^lua_State) -> c.int {
 		lua_pushboolean(L, 1)
 		return 1
 	}
-	lua_pushboolean(L, send_keys(seq) ? 1 : 0)
+	lua_pushboolean(L, platforms.send_keys(seq) ? 1 : 0)
 	return 1
 }
 
@@ -1681,12 +1780,12 @@ lua_link_dir :: proc "c" (L: ^lua_State) -> c.int {
 	target := lua_plugin_path(L, lua_string(L, 2))
 	if link == "" || target == "" do return lua_fail(L, "Link_Dir: missing path")
 	if !os.is_dir(target) do return lua_fail(L, "Link_Dir: the target folder doesn't exist")
-	if _, is_link := dir_link_target(link); is_link {
-		if !dir_unlink(link) do return lua_fail(L, "Link_Dir: couldn't replace the old link")
+	if _, is_link := platforms.dir_link_target(link); is_link {
+		if !platforms.dir_unlink(link) do return lua_fail(L, "Link_Dir: couldn't replace the old link")
 	} else if os.exists(link) {
 		return lua_fail(L, "Link_Dir: a folder or file is already there")
 	}
-	if !dir_link(link, target) do return lua_fail(L, "Link_Dir: couldn't create the link")
+	if !platforms.dir_link(link, target) do return lua_fail(L, "Link_Dir: couldn't create the link")
 	lua_pushboolean(L, 1)
 	return 1
 }
@@ -1695,7 +1794,7 @@ lua_link_dir :: proc "c" (L: ^lua_State) -> c.int {
 // to, nil for anything else.
 lua_link_target :: proc "c" (L: ^lua_State) -> c.int {
 	context = runtime.default_context()
-	target, ok := dir_link_target(lua_plugin_path(L, lua_string(L, 1)))
+	target, ok := platforms.dir_link_target(lua_plugin_path(L, lua_string(L, 1)))
 	if !ok {
 		lua_pushnil(L)
 		return 1
@@ -1707,12 +1806,12 @@ lua_link_target :: proc "c" (L: ^lua_State) -> c.int {
 // Unlink_Dir(path) -> bool: removes a link only; never a real folder, never the files it showed.
 lua_unlink_dir :: proc "c" (L: ^lua_State) -> c.int {
 	context = runtime.default_context()
-	lua_pushboolean(L, dir_unlink(lua_plugin_path(L, lua_string(L, 1))) ? 1 : 0)
+	lua_pushboolean(L, platforms.dir_unlink(lua_plugin_path(L, lua_string(L, 1))) ? 1 : 0)
 	return 1
 }
 
 // Programs started by Run, by id (closed once Run_Status has reported their exit).
-lua_runs: map[i64]Proc_Info
+lua_runs: map[i64]platforms.Proc_Info
 lua_run_last: i64
 
 // Run(exe, args [, dir]) -> id | nil, err: starts a program with no window and returns at once (an
@@ -1724,7 +1823,7 @@ lua_run :: proc "c" (L: ^lua_State) -> c.int {
 	if exe == "" || !os.exists(exe) do return lua_fail(L, fmt.tprintf("Run: %s doesn't exist", exe))
 	dir := lua_plugin_path(L, lua_string(L, 3))
 	if dir == "" do dir = filepath.dir(exe)
-	pi, ok := spawn_hidden(exe, exe_command(exe, lua_string(L, 2)), dir)
+	pi, ok := platforms.spawn_hidden(exe, platforms.exe_command(exe, lua_string(L, 2)), dir)
 	if !ok do return lua_fail(L, fmt.tprintf("Run: couldn't start %s", filepath.base(exe)))
 	lua_run_last += 1
 	lua_runs[lua_run_last] = pi
@@ -1741,12 +1840,12 @@ lua_run_status :: proc "c" (L: ^lua_State) -> c.int {
 		lua_pushnil(L)
 		return 1
 	}
-	code, done := proc_exit_code(proc_handle(pi))
+	code, done := platforms.proc_exit_code(platforms.proc_handle(pi))
 	if !done {
 		lua_pushstring(L, "running")
 		return 1
 	}
-	proc_release(pi)
+	platforms.proc_release(pi)
 	delete_key(&lua_runs, id)
 	lua_pushinteger(L, i64(code))
 	return 1

@@ -15,7 +15,9 @@ import "core:strconv"
 import "core:strings"
 import "core:sync"
 import "core:thread"
+import "core:time"
 import rl "vendor:raylib"
+import "platforms"
 
 // Online Mode: the single switch for everything that touches the network (off by default).
 // Plugins only get internet through these functions, and only while it's on:
@@ -25,12 +27,13 @@ import rl "vendor:raylib"
 //   Http_Download(url, path, function(ok, err, status) end [, headers])  -- relative paths = the plugin's folder
 //   headers: { ["Authorization"] = "Bearer ...", ... } sent with the request
 //   Http_Pending()                            -> requests still running (handy for Dialog_Process)
+//   Ws_Exchange(url, send, function(ok, replies | err, partial) end [, opts])   -- WebSockets, see below
 //
 // Requests run on worker threads; callbacks fire from the main loop. Turning Online Mode
 // off is a killswitch: new requests fail at once, running transfers stop at the next chunk
 // and report "Online mode was turned off", and actions marked `online = true` are disabled.
 
-// The transfer itself is http_fetch, in online_<os>.odin (wininet / libcurl).
+// The transfer itself is http_fetch below, over the OS transport in platforms (http_open...).
 
 HTTP_MAX_BYTES :: 256 * 1024 * 1024
 
@@ -80,7 +83,7 @@ http_pending :: proc() -> int {
 
 http_start :: proc(L: ^lua_State, url, path: string, callback: c.int, headers := "") {
 	r := new(Http_Request)
-	r.L = L
+	r.L = L != nil ? lua_main_state(L) : nil // a request made in a coroutine still answers on the state itself
 	r.callback = callback
 	r.url = strings.clone(url)
 	r.path = strings.clone(path)
@@ -108,6 +111,39 @@ http_start_native :: proc(url, path: string, on_done: proc(r: ^Http_Request), us
 // Online Mode went off (or was toggled) since the request started.
 http_killed :: proc(r: ^Http_Request) -> bool {
 	return sync.atomic_load(&online_gen) != r.gen
+}
+
+// Downloads r.url into body and sets r.status. On failure sets r.err and returns false.
+http_fetch :: proc(r: ^Http_Request, body: ^[dynamic]u8) -> bool {
+	conn, err := platforms.http_open(r.url, r.headers)
+	if err != "" {
+		r.err = strings.clone(err)
+		return false
+	}
+	defer platforms.http_close(conn)
+	r.status = platforms.http_status(conn)
+	if length := platforms.http_length(conn); length > 0 do sync.atomic_store(&r.total, length)
+
+	buf: [16 * 1024]u8
+	for {
+		if http_killed(r) {
+			r.err = strings.clone("Online Mode was turned off")
+			return false
+		}
+		got, ok := platforms.http_read(conn, buf[:])
+		if !ok {
+			r.err = strings.clone("Connection dropped")
+			return false
+		}
+		if got == 0 do break
+		append(body, ..buf[:got])
+		sync.atomic_store(&r.got, i64(len(body)))
+		if len(body) > HTTP_MAX_BYTES {
+			r.err = strings.clone("Response too large")
+			return false
+		}
+	}
+	return true
 }
 
 http_worker :: proc(data: rawptr) {
@@ -144,6 +180,7 @@ http_worker :: proc(data: rawptr) {
 // Delivers finished requests to their Lua callbacks. Called once per frame.
 online_update :: proc() {
 	url_images_update()
+	ws_update()
 	for i := 0; i < len(http_requests); {
 		r := http_requests[i]
 		if !sync.atomic_load(&r.done) {
@@ -202,6 +239,7 @@ online_shutdown :: proc() {
 		http_free(r)
 	}
 	clear(&http_requests)
+	ws_shutdown()
 }
 
 // ---------------------------------------------------------------------------
@@ -252,6 +290,264 @@ lua_headers_arg :: proc(L: ^lua_State, idx: c.int) -> string {
 		lua_pop(L, 1)
 	}
 	return strings.to_string(b)
+}
+
+// ======== websockets ========
+
+// Ws_Exchange(url, send, callback [, { stop = "text" | {"text", ...}, count = 1, timeout = 15 }])
+//   Opens a ws:// / wss:// socket, sends `send` (a string or a list of strings, as text messages) and
+//   collects the text messages the server sends back. It ends when `count` of them contained one of
+//   the `stop` strings (plain text, not patterns), when the server closes the socket, or when
+//   `timeout` seconds pass with no message (60 s in all at most).
+//   callback(true, { message, ... }) when it ended by `stop` or a close (no `stop`: a timeout too);
+//   callback(false, err, { message, ... }) otherwise, with what did arrive.
+// Made for request / answer protocols (Nostr relays: send a REQ, stop = '["EOSE"'). Needs Online Mode.
+
+WS_MAX_BYTES :: 64 * 1024 * 1024
+WS_MAX_SECONDS :: 60
+
+Ws_Request :: struct {
+	L:        ^lua_State,
+	callback: c.int,
+	url:      string,
+	sends:    [dynamic]string,
+	stop:     [dynamic]string,
+	count:    int,
+	timeout:  u32, // ms, per message
+	gen:      u64,
+	// set by the worker
+	ok:       bool,
+	err:      string,
+	replies:  [dynamic]string,
+	done:     bool, // atomic
+	worker:   ^thread.Thread,
+	// the socket, shared with the main loop's watchdog (ws_update) under lock
+	lock:     sync.Mutex,
+	conn:     platforms.Ws_Conn,
+	open:     bool,
+	aborted:  bool,
+	started:  time.Tick,
+	last:     i64, // atomic: tick (ns) of the last message / the connect
+}
+
+ws_requests: [dynamic]^Ws_Request
+
+// Closes the socket of a stalled exchange from the main loop (see platforms.ws_abort).
+ws_watchdog :: proc(r: ^Ws_Request) {
+	if !sync.atomic_load(&r.open) do return
+	idle := time.duration_seconds(time.tick_diff(time.Tick{sync.atomic_load(&r.last)}, time.tick_now()))
+	total := time.duration_seconds(time.tick_since(r.started))
+	if idle < f64(r.timeout) / 1000 && total < WS_MAX_SECONDS && sync.atomic_load(&online_gen) == r.gen do return
+	sync.mutex_lock(&r.lock)
+	defer sync.mutex_unlock(&r.lock)
+	if r.open && !r.aborted {
+		r.aborted = true
+		platforms.ws_abort(r.conn)
+	}
+}
+
+ws_worker :: proc(data: rawptr) {
+	r := (^Ws_Request)(data)
+	context = runtime.default_context()
+	defer sync.atomic_store(&r.done, true)
+	defer free_all(context.temp_allocator)
+
+	conn, err := platforms.ws_open(r.url, r.timeout)
+	if err != "" {
+		r.err = strings.clone(err)
+		return
+	}
+	sync.mutex_lock(&r.lock)
+	r.conn = conn
+	sync.atomic_store(&r.last, time.tick_now()._nsec)
+	sync.atomic_store(&r.open, true)
+	sync.mutex_unlock(&r.lock)
+	defer {
+		sync.mutex_lock(&r.lock)
+		if r.aborted do conn.socket = nil // the watchdog closed it
+		platforms.ws_close(conn)
+		sync.atomic_store(&r.open, false)
+		sync.mutex_unlock(&r.lock)
+	}
+	for m in r.sends {
+		if !platforms.ws_send(conn, m) {
+			r.err = strings.clone("Couldn't send the request")
+			return
+		}
+	}
+	start := r.started
+	hits, total := 0, 0
+	msg := make([dynamic]u8)
+	defer delete(msg)
+	for {
+		if sync.atomic_load(&online_gen) != r.gen {
+			r.err = strings.clone("Online Mode was turned off")
+			return
+		}
+		if time.duration_seconds(time.tick_since(start)) > WS_MAX_SECONDS {
+			r.err = strings.clone("Took too long")
+			return
+		}
+		clear(&msg)
+		closed, rerr := platforms.ws_receive(conn, &msg, WS_MAX_BYTES - total)
+		sync.atomic_store(&r.last, time.tick_now()._nsec)
+		sync.mutex_lock(&r.lock)
+		aborted := r.aborted
+		sync.mutex_unlock(&r.lock)
+		if aborted { // the watchdog gave up on it
+			if sync.atomic_load(&online_gen) != r.gen do rerr = "Online Mode was turned off"
+			else if time.duration_seconds(time.tick_since(start)) > WS_MAX_SECONDS do rerr = "Took too long"
+			else do rerr = "Timed out"
+			closed = false
+		}
+		if closed {
+			r.ok = true
+			return
+		}
+		if rerr != "" {
+			r.ok = len(r.stop) == 0 && rerr == "Timed out" // no end marker: silence is the end
+			if !r.ok do r.err = strings.clone(rerr)
+			return
+		}
+		total += len(msg)
+		text := string(msg[:])
+		append(&r.replies, strings.clone(text))
+		for u in r.stop {
+			if strings.contains(text, u) {
+				hits += 1
+				break
+			}
+		}
+		if len(r.stop) > 0 && hits >= r.count {
+			r.ok = true
+			return
+		}
+	}
+}
+
+ws_update :: proc() {
+	for i := 0; i < len(ws_requests); {
+		r := ws_requests[i]
+		if !sync.atomic_load(&r.done) {
+			ws_watchdog(r)
+			i += 1
+			continue
+		}
+		ordered_remove(&ws_requests, i)
+		thread_end(&r.worker)
+		if r.ok && sync.atomic_load(&online_gen) != r.gen {
+			r.ok = false
+			r.err = strings.clone("Online Mode was turned off")
+		}
+		ws_deliver(r)
+		ws_free(r)
+	}
+}
+
+ws_deliver :: proc(r: ^Ws_Request) {
+	if r.callback == LUA_NOREF do return
+	L := r.L
+	lua_rawgeti(L, LUA_REGISTRYINDEX, i64(r.callback))
+	lua_pushboolean(L, r.ok ? 1 : 0)
+	push_replies :: proc(L: ^lua_State, r: ^Ws_Request) {
+		lua_createtable(L, c.int(len(r.replies)), 0)
+		for m, k in r.replies {
+			lua_pushlstring(L, raw_data(m), c.size_t(len(m)))
+			lua_rawseti(L, -2, i64(k + 1))
+		}
+	}
+	nargs: c.int = 2
+	if r.ok {
+		push_replies(L, r)
+	} else {
+		lua_pushstring(L, text_cs(r.err))
+		push_replies(L, r)
+		nargs = 3
+	}
+	if lua_pcall(L, nargs, 0, 0) != LUA_OK {
+		name := lua_owner_name(L)
+		msg := lua_string(L, -1)
+		plugin_logf("%s: Ws_Exchange callback: %s", name, msg)
+		set_status("%s: %s", name, msg)
+		lua_pop(L, 1)
+	}
+}
+
+ws_free :: proc(r: ^Ws_Request) {
+	if r.callback != LUA_NOREF do luaL_unref(r.L, LUA_REGISTRYINDEX, r.callback)
+	delete(r.url)
+	for m in r.sends do delete(m)
+	delete(r.sends)
+	for m in r.stop do delete(m)
+	delete(r.stop)
+	for m in r.replies do delete(m)
+	delete(r.replies)
+	delete(r.err)
+	free(r)
+}
+
+// A Lua state is closing: its exchanges finish unheard.
+ws_forget :: proc(L: ^lua_State) {
+	for r in ws_requests {
+		if r.L != L || r.callback == LUA_NOREF do continue
+		luaL_unref(r.L, LUA_REGISTRYINDEX, r.callback)
+		r.callback = LUA_NOREF
+	}
+}
+
+// On exit: finished workers are joined; one still waiting on a quiet server (up to its timeout) is
+// left to the process exit rather than holding Saber open.
+ws_shutdown :: proc() {
+	for r in ws_requests {
+		r.callback = LUA_NOREF
+		if sync.atomic_load(&r.done) {
+			thread_end(&r.worker)
+			ws_free(r)
+		}
+	}
+	clear(&ws_requests)
+}
+
+// Lua strings at idx: a string or a list of them.
+ws_string_list :: proc(L: ^lua_State, idx: c.int, out: ^[dynamic]string) {
+	switch lua_type(L, idx) {
+	case LUA_TSTRING:
+		append(out, strings.clone(lua_string(L, idx)))
+	case LUA_TTABLE:
+		n := int(lua_rawlen(L, idx))
+		for k in 1 ..= n {
+			if lua_rawgeti(L, idx, i64(k)) == LUA_TSTRING do append(out, strings.clone(lua_string(L, -1)))
+			lua_pop(L, 1)
+		}
+	}
+}
+
+lua_ws_exchange :: proc "c" (L: ^lua_State) -> c.int {
+	context = runtime.default_context()
+	r := new(Ws_Request)
+	r.L = lua_main_state(L)
+	r.url = strings.clone(lua_string(L, 1))
+	ws_string_list(L, 2, &r.sends)
+	r.callback = dialog_ref_arg(L, 3)
+	r.count = 1
+	r.timeout = 15000
+	if lua_type(L, 4) == LUA_TTABLE {
+		lua_getfield(L, 4, "stop")
+		ws_string_list(L, -1, &r.stop)
+		lua_pop(L, 1)
+		r.count = max(1, int(lua_field_num(L, 4, "count", 1)))
+		r.timeout = u32(clamp(lua_field_num(L, 4, "timeout", 15), 1, WS_MAX_SECONDS) * 1000)
+	}
+	r.gen = sync.atomic_load(&online_gen)
+	r.started = time.tick_now()
+	append(&ws_requests, r)
+	if !online_enabled() {
+		r.err = strings.clone("Online Mode is off (Settings)")
+		sync.atomic_store(&r.done, true)
+		return 0
+	}
+	r.worker = thread.create_and_start_with_data(r, ws_worker)
+	return 0
 }
 
 // ======== downloads ========
@@ -385,6 +681,50 @@ downloads_update :: proc() {
 
 download_killed :: proc(d: ^Download_Job) -> bool {
 	return sync.atomic_load(&d.cancel) || sync.atomic_load(&online_gen) != d.gen
+}
+
+// Streams d.url into `part`, resuming at `offset` (a Range request; a server that answers 200
+// instead restarts the file). Returns "" on success, else the error.
+download_fetch :: proc(d: ^Download_Job, part: string, offset: i64) -> string {
+	headers := d.headers
+	if offset > 0 do headers = fmt.tprintf("%sRange: bytes=%d-\r\n", headers, offset)
+	conn, err := platforms.http_open(d.url, headers)
+	if err != "" do return err
+	defer platforms.http_close(conn)
+	offset := offset
+	switch status := platforms.http_status(conn); status {
+	case 206:
+	case 200: offset = 0 // no resume: start over
+	case 416:
+		if offset > 0 { // the .part is already whole
+			sync.atomic_store(&d.got, offset)
+			sync.atomic_store(&d.total, offset)
+			return ""
+		}
+		return "HTTP 416"
+	case: return fmt.tprintf("HTTP %d", status)
+	}
+	if length := platforms.http_length(conn); length > 0 do sync.atomic_store(&d.total, offset + length)
+	sync.atomic_store(&d.got, offset)
+
+	flags: os.File_Flags = {.Write, .Create}
+	flags += offset > 0 ? {.Append} : {.Trunc}
+	f, ferr := os.open(part, flags)
+	if ferr != nil do return fmt.tprintf("Couldn't write %s", part)
+	defer os.close(f)
+	buf := make([]u8, 256 * 1024, context.temp_allocator)
+	got := offset
+	for {
+		if download_killed(d) do return sync.atomic_load(&d.cancel) ? "Cancelled" : "Online Mode was turned off"
+		n, ok := platforms.http_read(conn, buf)
+		if !ok do return "Connection dropped (it resumes next time)"
+		if n == 0 do break
+		if _, werr := os.write(f, buf[:n]); werr != nil do return "Couldn't write to disk (full?)"
+		got += i64(n)
+		sync.atomic_store(&d.got, got)
+	}
+	if t := sync.atomic_load(&d.total); t > 0 && got < t do return "Connection dropped (it resumes next time)"
+	return ""
 }
 
 download_worker :: proc(data: rawptr) {
@@ -1061,7 +1401,7 @@ url_image :: proc(url: string) -> (rl.Texture2D, bool) {
 
 url_img_worker :: proc() {
 	context = runtime.default_context()
-	thumbs_com_init()
+	platforms.thumbs_com_init()
 	for {
 		sync.sema_wait(&url_img_sema)
 		sync.mutex_lock(&url_imgs_lock)

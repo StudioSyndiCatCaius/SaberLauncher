@@ -10,6 +10,8 @@ import "core:strconv"
 import "core:strings"
 import "core:time"
 import rl "vendor:raylib"
+import "platforms"
+import "consoles"
 
 Game :: struct {
 	root:             string,
@@ -191,11 +193,11 @@ game_launch :: proc(g: ^Game) -> (ok: bool, err: string) {
 	}
 	cmd, wait_name, fail_msg: string
 	if exe_path, has_exe := resolve_launch_exe(g); has_exe {
-		cmd = exe_command(exe_path, strings.trim_space(g.launch_args))
+		cmd = platforms.exe_command(exe_path, strings.trim_space(g.launch_args))
 		wait_name = filepath.base(exe_path)
 		fail_msg = fmt.tprintf("Failed to start %s", g.exe_name)
 	} else if os.exists(g.play_bat) {
-		cmd = bat_command(g.play_bat)
+		cmd = platforms.bat_command(g.play_bat)
 		fail_msg = "Failed to start PLAY.bat"
 	} else if strings.trim_space(g.exe_name) != "" {
 		return false, fmt.tprintf("Missing exe: %s", g.exe_name)
@@ -209,7 +211,7 @@ game_launch :: proc(g: ^Game) -> (ok: bool, err: string) {
 		work = filepath.is_abs(wd) ? wd : tjoin({g.root, wd})
 		if !os.exists(work) do work = g.root
 	}
-	pi, created := spawn_process("", cmd, work)
+	pi, created := platforms.spawn_process("", cmd, work)
 	if !created {
 		splash_end()
 		return false, fail_msg
@@ -244,6 +246,10 @@ Ext_Emu :: struct {
 
 EXT_EMU_DEFAULT := #partial [Retro_Platform]Ext_Emu {
 	.SWITCH = {"Eden", "eden.exe", "Eden", `-f -g "{rom}"`}, // -f fullscreen, -g game
+	.XBOX   = {"xemu", "xemu.exe", "Xemu", `-full-screen -dvd_path "{rom}"`}, // boots the dashboard if it can't read the disc
+	// installs the dump (every start) and boots it in a bare window; Vita3K's app.lua boots an
+	// installed game by title ID instead (-r)
+	.VITA   = {"Vita3K", "Vita3K.exe", "Vita3K", `--frontend sdl -F "{rom}"`},
 }
 
 // The emulator exe for a platform and its argument template (temp).
@@ -276,30 +282,46 @@ ext_emu_play :: proc(g: ^Game) -> (ok: bool, err: string) {
 	rom := g.rom_path
 	if rom == "" do return false, fmt.tprintf("%s has no rom= file", g.title)
 	if !os.exists(rom) do return false, fmt.tprintf("Couldn't find %s", rom)
+	if g.platform == .XBOX && consoles.xbox_iso_is_redump(rom) {
+		return false, fmt.tprintf("%s is a full disc image: xemu needs an XISO (convert it with extract-xiso)", filepath.base(rom))
+	}
+	if g.platform == .VITA && vita_is_vitamin(rom) {
+		return false, fmt.tprintf("%s is a Vitamin dump: Vita3K needs a NoNpDrm dump (with sce_sys/package/work.bin)", filepath.base(rom))
+	}
 	exe, args, found := ext_emu_resolve(g.platform)
 	if !found {
 		plat := RETRO_PLATFORM_DIR[g.platform]
 		if def.exe != "" do return false, fmt.tprintf("%s needs %s: put %s in APP\\apps\\%s, or set %s.exe= in APP\\emulators.ini", RETRO_PLATFORM_NAME[g.platform], emu_name, def.exe, def.dir, plat)
 		return false, fmt.tprintf("No emulator for %s: set %s.exe= in APP\\emulators.ini", RETRO_PLATFORM_NAME[g.platform], plat)
 	}
+	exe_heap, args_heap := strings.clone(exe), strings.clone(args)
+	defer delete(exe_heap)
+	defer delete(args_heap)
+	exe, args = exe_heap, args_heap
+
+	// the emulator's app.lua (if any): preconfig for this game (it may pick this start's arguments),
+	// in-app actions in the overlay
+	if own := app_script_begin(exe, "", g); own != "" do args = own
+	defer app_script_end()
 	arg_line, _ := strings.replace_all(args, "{rom}", rom, context.temp_allocator)
 	if strings.trim_space(arg_line) == "" do arg_line = fmt.tprintf("\"%s\"", rom)
-	cmd := strings.clone(exe_command(exe, arg_line))
+	cmd := strings.clone(platforms.exe_command(exe, arg_line))
 	defer delete(cmd)
-	exe_heap := strings.clone(exe)
-	defer delete(exe_heap)
-	exe = exe_heap
-
-	// the emulator's app.lua (if any): preconfig for this game, in-app actions in the overlay
-	app_script_begin(exe, "", g)
-	defer app_script_end()
+	// then the game's own preconfig.lua (gamedata.odin), which may override what the app's set
+	gamedata_begin(g, emu_name, "", exe)
+	defer gamedata_end()
+	// the app script may already know the game can't start (no keys, ...)
+	if why := app_script_boot_error(g, "start"); why != "" do return false, why
 	splash_begin(g)
-	pi, created := spawn_process("", cmd, filepath.dir(exe))
+	pi, created := platforms.spawn_process("", cmd, filepath.dir(exe))
 	if !created {
 		splash_end()
 		return false, fmt.tprintf("Failed to start %s", filepath.base(exe))
 	}
-	elapsed, _ := run_session(pi, .Game, g.title, filepath.base(exe))
+	watch := Boot_Watch{g = g}
+	defer delete(watch.error)
+	elapsed, detached := run_session(pi, .Game, g.title, filepath.base(exe), &watch)
+	if why := ext_emu_boot_failure(g, emu_name, &watch, elapsed, detached); why != "" do return false, why
 
 	g.playtime_seconds += max(elapsed, 0)
 	today := today_iso()
@@ -308,6 +330,34 @@ ext_emu_play :: proc(g: ^Game) -> (ok: bool, err: string) {
 	g.date_last = strings.clone(today)
 	if g.records_path != "" do game_save_records(g) // library installs; drive ROMs keep it for this run
 	return true, ""
+}
+
+// Why an external emulator's game didn't start (temp; "" = it did, or no idea): what the app script's
+// boot_error found while it ran (Saber closed the emulator then) or finds now that it has closed,
+// else the emulator's own exit code when it died early.
+ext_emu_boot_failure :: proc(g: ^Game, emu_name: string, w: ^Boot_Watch, elapsed: int, detached: bool) -> string {
+	if w.error != "" do return strings.clone(w.error, context.temp_allocator)
+	// still running in the background, quit by the player, or it closed after the game was going
+	if detached || w.quit || elapsed >= BOOT_WATCH_SEC do return ""
+	if why := app_script_boot_error(g, "ended", elapsed, w.exit_code); why != "" do return why
+	if w.exit_code == 0 do return ""
+	return fmt.tprintf("%s closed with error %s before %s started. %s", emu_name, exit_code_text(w.exit_code), g.title, exit_code_hint(w.exit_code))
+}
+
+// A Windows exit code as people search for it: NTSTATUS crashes in hex, small codes in decimal.
+exit_code_text :: proc(code: u32) -> string {
+	return code >= 0x10000 ? fmt.tprintf("0x%08X", code) : fmt.tprintf("%d", code)
+}
+
+exit_code_hint :: proc(code: u32) -> string {
+	switch code {
+	case 0xC0000135: return "A DLL it needs is missing: install the latest Microsoft Visual C++ Redistributable (x64), or reinstall the emulator."
+	case 0xC000007B: return "One of its files is for the wrong kind of Windows (32-bit / 64-bit): reinstall the emulator."
+	case 0xC0000005: return "It crashed: update your graphics driver, or try the game with the emulator's default settings."
+	case 0xC0000409, 0xC000041D: return "It stopped itself on an internal error."
+	case 0xC0000017, 0xC000012D: return "Windows ran out of memory: close other programs, or give Windows a bigger page file."
+	}
+	return "It may have shown its own message: try the game from the emulator itself to see it."
 }
 
 game_save_records :: proc(g: ^Game) {
@@ -330,7 +380,7 @@ today_iso :: proc() -> string {
 
 // ======== scan ========
 
-// Drives are addressed by letter on every platform; drives_<os>.odin maps letters to
+// Drives are addressed by letter on every platform; platforms maps letters to
 // volumes (on Linux, to mount points) and provides current_drive_mask, drive_type,
 // drive_root, drive_path, volume_label and volume_serial.
 
@@ -379,22 +429,22 @@ sort_games_by_title :: proc(games: []Game) {
 }
 
 is_insertable_drive :: proc(letter: rune) -> bool {
-	if is_system_drive(letter) || drive_ignored(letter) do return false
-	kind := drive_type(letter)
+	if platforms.is_system_drive(letter) || drive_ignored(letter) do return false
+	kind := platforms.drive_type(letter)
 	return kind == DRIVE_REMOVABLE || kind == DRIVE_CDROM || kind == DRIVE_FIXED
 }
 
 scan_portable_drives :: proc(out: ^[dynamic]Game) {
-	mask := current_drive_mask()
+	mask := platforms.current_drive_mask()
 	for i in 0 ..< 26 {
 		letter := rune('A' + i)
 		if mask & (u32(1) << u32(i)) == 0 || !is_insertable_drive(letter) do continue
 		first := len(out)
 		defer for k in first ..< len(out) do out[k].drive_letter = u8(letter)
 		if scan_deferred do drive_scan_note(fmt.tprintf("%c:", letter))
-		label := volume_label(letter)
+		label := platforms.volume_label(letter)
 		if scan_deferred do drive_scan_note(label)
-		root_str := drive_root(letter)
+		root_str := platforms.drive_root(letter)
 		has_files := root_str != "" // "" = an optical drive whose disc isn't mounted (audio / raw data)
 		if has_files {
 			if g, ok := game_from_folder(root_str, label, true); ok {
@@ -408,7 +458,7 @@ scan_portable_drives :: proc(out: ^[dynamic]Game) {
 		}
 		before := len(out)
 		if has_files do scan_children(out, root_str, label, true)
-		if len(out) == before && drive_type(letter) == DRIVE_CDROM {
+		if len(out) == before && platforms.drive_type(letter) == DRIVE_CDROM {
 			if g, ok := disc_game(letter, label); ok do append(out, g)
 		}
 		if has_files {
@@ -436,26 +486,6 @@ scan_children :: proc(out: ^[dynamic]Game, parent, label: string, from_drive: bo
 // with the file name as fallback, so No-Intro-named ROMs are found either way.
 // PS1 disc images (.cue + .bin) are found the same way; SYSTEM.CNF inside the image gives the serial.
 
-// ext is lowercase, with the dot
-rom_platform :: proc(ext: string) -> (Retro_Platform, bool) {
-	switch ext {
-	case ".gb":                  return .GB, true
-	case ".gbc":                 return .GBC, true
-	case ".gba":                 return .GBA, true
-	case ".nes":                 return .NES, true
-	case ".sfc", ".smc":         return .SNES, true
-	case ".n64", ".z64", ".v64": return .N64, true
-	case ".md", ".gen", ".smd":  return .MD, true
-	case ".sms":                 return .SMS, true
-	case ".gg":                  return .GG, true
-	case ".nds":                 return .NDS, true
-	case ".pce":                 return .PCE, true
-	case ".a26":                 return .A2600, true
-	case ".nsp", ".xci", ".nro":  return .SWITCH, true
-	}
-	return .None, false
-}
-
 ROM_MAX_PER_DRIVE :: 1000
 ROM_MAX_HASH_SIZE :: 32 * 1024 * 1024 // bigger ROMs (N64, DS) are identified by file name only
 
@@ -478,8 +508,24 @@ scan_rom_dir :: proc(out: ^[dynamic]Game, dir, label: string, found: ^int) {
 	fis, _ := list_dir(dir)
 	for fi in fis {
 		if found^ >= ROM_MAX_PER_DRIVE do return
+		if fi.type == .Directory {
+			// a PS Vita game kept unzipped (consoles.vita_dir_info)
+			if fi.name == "_Saber" || strings.has_prefix(fi.name, "$") || strings.has_suffix(fi.name, INSTALL_PART) do continue
+			if g, ok := vita_folder_game(fi, label); ok {
+				append(out, g)
+				found^ += 1
+			}
+			continue
+		}
 		if fi.type != .Regular do continue
 		ext := ext_lower(fi.name)
+		if ext == ".vpk" || ext == ".zip" {
+			if g, ok := vita_zip_game(fi, label); ok {
+				append(out, g)
+				found^ += 1
+			}
+			continue
+		}
 		if ext == ".cue" {
 			if g, ok := cue_game(fi, label); ok {
 				append(out, g)
@@ -488,7 +534,7 @@ scan_rom_dir :: proc(out: ^[dynamic]Game, dir, label: string, found: ^int) {
 			continue
 		}
 		if ext == ".gdi" {
-			if serial, ok := dc_image_serial(fi.fullpath); ok {
+			if serial, ok := consoles.dc_image_serial(fi.fullpath); ok {
 				append(out, rom_game(fi, label, .DC, serial, hash = false))
 				found^ += 1
 			}
@@ -501,6 +547,14 @@ scan_rom_dir :: proc(out: ^[dynamic]Game, dir, label: string, found: ^int) {
 			}
 			continue
 		}
+		if ext == ".iso" || ext == ".xiso" {
+			if g, ok := xbox_iso_game(fi, label); ok {
+				append(out, g)
+				found^ += 1
+				continue
+			}
+			if ext == ".xiso" do continue
+		}
 		if ext == ".iso" {
 			if g, ok := ps3_iso_game(fi, label); ok {
 				append(out, g)
@@ -508,137 +562,165 @@ scan_rom_dir :: proc(out: ^[dynamic]Game, dir, label: string, found: ^int) {
 				continue
 			}
 		}
-		if is_n3ds_ext(ext) {
+		if consoles.is_n3ds_ext(ext) {
 			append(out, n3ds_game(fi, label))
 			found^ += 1
 			continue
 		}
 		if ext == ".iso" {
-			if platform, serial, ok := ps_iso_id(fi.fullpath); ok {
+			if platform, serial, ok := consoles.ps_iso_id(fi.fullpath); ok {
 				append(out, rom_game(fi, label, platform, serial, hash = false))
 				found^ += 1
 				continue
 			}
 		}
-		if is_dolphin_ext(ext) {
-			if platform, id, ok := dolphin_image_id(fi.fullpath, ext); ok {
+		if consoles.is_dolphin_ext(ext) {
+			if platform, id, ok := consoles.dolphin_image_id(fi.fullpath, ext); ok {
 				// the game ID is the serial; set before plugins_apply runs inside rom_game
 				append(out, rom_game(fi, label, platform, id))
 				found^ += 1
 			}
 			continue
 		}
-		platform, ok := rom_platform(ext)
+		platform, ok := consoles.rom_platform(ext)
 		if !ok do continue
-		if ext == ".md" && !md_has_sega_header(fi.fullpath) do continue // README.md etc.
-		serial := platform == .SWITCH ? switch_title_id(fi.name) : ""
-		if switch_addon_id(serial) do continue // an update / DLC beside its game: the emulator's (retro.md)
+		if ext == ".md" && !consoles.md_has_sega_header(fi.fullpath) do continue // README.md etc.
+		serial := platform == .SWITCH ? consoles.switch_title_id(fi.name) : ""
+		if consoles.switch_addon_id(serial) do continue // an update / DLC beside its game: the emulator's (retro.md)
 		append(out, rom_game(fi, label, platform, serial, hash = !platform_external(platform))) // multi-GB images: name only
 		found^ += 1
 	}
 }
 
-// "[0100ABCD12340000]" in a Switch dump's file name (the usual scene naming): its title ID, the
-// game's serial for plugins (temp; "" when absent).
-switch_title_id :: proc(name: string) -> string {
-	for i := 0; i + 18 <= len(name); i += 1 {
-		if name[i] != '[' || name[i + 17] != ']' do continue
-		id := name[i + 1:i + 17]
-		hex := true
-		for c in transmute([]u8)id do if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) do hex = false
-		if hex do return ascii_upper(id, context.temp_allocator)
-	}
-	return ""
-}
-
-// A Switch title ID that is not a game: updates are the game's ID + 0x800, DLC the game's ID +
-// 0x1000 + n, so a game's ID has its low 13 bits clear.
-switch_addon_id :: proc(id: string) -> bool {
-	if len(id) != 16 do return false
-	v, ok := strconv.parse_u64_of_base(id, 16)
-	return ok && v & 0x1FFF != 0
-}
-
-// GameCube / Wii images, played by Dolphin. .iso is shared with PS2 / PSP and .ciso with
-// PSP's CSO, so every one is only taken when the disc header's magic says GameCube or Wii.
-is_dolphin_ext :: proc(ext: string) -> bool {
-	switch ext {
-	case ".iso", ".gcm", ".ciso", ".rvz", ".wia", ".wbfs", ".gcz": return true
-	}
-	return false
-}
-
-GC_MAGIC  :: 0xC2339F3D // big-endian u32 at 0x1C of the disc header
-WII_MAGIC :: 0x5D1C9EA3 // big-endian u32 at 0x18
-
-// Platform and 6-character game ID (e.g. "GALE01", "" when unknown) of a GameCube / Wii image.
-dolphin_image_id :: proc(path, ext: string) -> (platform: Retro_Platform, id: string, ok: bool) {
-	f, err := os.open(path)
-	if err != nil do return
-	defer os.close(f)
-	be32 :: proc(b: []byte) -> u32 { return u32(b[0]) << 24 | u32(b[1]) << 16 | u32(b[2]) << 8 | u32(b[3]) }
-
-	head: [0x60]byte
-	if n, _ := os.read_at(f, head[:], 0); n < 0x20 do return
-	hdr_off: i64 // where the plain disc header lives in the file
-	switch ext {
-	case ".iso", ".gcm": hdr_off = 0
-	case ".ciso": // "CISO" + block size + block map, data from 0x8000
-		if string(head[:4]) != "CISO" do return
-		hdr_off = 0x8000
-	case ".rvz", ".wia": // header 1 (0x48) + header 2, whose disc header copy starts 0x10 in
-		if string(head[:3]) != "RVZ" && string(head[:3]) != "WIA" do return
-		hdr_off = 0x58
-	case ".wbfs": // "WBFS"; the first disc's header copy sits one HD sector in
-		if string(head[:4]) != "WBFS" do return
-		hdr_off = i64(1) << head[8]
-	case ".gcz": // compressed: only the magic word, no readable header -> name it by file name
-		if be32(head[:4]) != 0x01C00BB1 do return // 0xB10BC001, little-endian
-		// GCZ is GameCube or Wii; Wii games are usually far bigger than a GC disc (1.4 GB)
-		fi, _ := os.stat(path, context.temp_allocator)
-		return fi.size > 1_500_000_000 ? .WII : .GC, "", true
-	}
-	disc: [0x20]byte
-	if n, _ := os.read_at(f, disc[:], hdr_off); n != len(disc) do return
-	switch {
-	case be32(disc[0x1C:]) == GC_MAGIC:  platform = .GC
-	case be32(disc[0x18:]) == WII_MAGIC: platform = .WII
-	case: return
-	}
-	for c in disc[:6] do if !(c >= 'A' && c <= 'Z' || c >= '0' && c <= '9') do return platform, "", true
-	return platform, strings.clone(string(disc[:6]), context.temp_allocator), true
-}
-
-// A decrypted PS3 disc image: PS3_DISC.SFB in the ISO9660 root, title + serial from
-// PS3_GAME/PARAM.SFO (TITLE, TITLE_ID "BLUS31426" -> "BLUS-31426"). Played by RPCS3.
+// A decrypted PS3 disc image (consoles.ps3_iso_info), played by RPCS3.
 ps3_iso_game :: proc(fi: os.File_Info, label: string) -> (Game, bool) {
-	f, err := os.open(fi.fullpath)
-	if err != nil do return {}, false
-	defer os.close(f)
-	read :: proc(ctx: rawptr, lba: u32, buf: []byte) -> bool {
-		n, e := os.read_at((^os.File)(ctx), buf, i64(lba) * ISO_SECTOR)
-		return e == nil && n == len(buf)
-	}
-	if _, ok := iso_find_file(read, f, "PS3_DISC.SFB", 64 * 1024, context.temp_allocator); !ok do return {}, false
-	sfo, _ := iso_find_file(read, f, "PS3_GAME/PARAM.SFO", 256 * 1024, context.temp_allocator)
-	serial := sfo_string(sfo, "TITLE_ID")
-	if len(serial) == 9 do serial = fmt.tprintf("%s-%s", serial[:4], serial[4:])
+	title, serial, ok := consoles.ps3_iso_info(fi.fullpath)
+	if !ok do return {}, false
 	g := rom_game(fi, label, .PS3, serial)
-	if t := sfo_string(sfo, "TITLE"); t != "" {
+	if title != "" {
 		delete(g.title)
-		g.title = strings.clone(t)
+		g.title = strings.clone(title)
 	}
 	return g, true
 }
 
-// Mega Drive ROMs carry "SEGA" at 0x100 (some pad it with a space); Markdown files never do.
-md_has_sega_header :: proc(path: string) -> bool {
-	f, err := os.open(path)
-	if err != nil do return false
-	defer os.close(f)
-	buf: [16]byte
-	n, _ := os.read_at(f, buf[:], 0x100)
-	return n == len(buf) && strings.contains(string(buf[:]), "SEGA")
+// An original Xbox image (.iso / .xiso, consoles.xbox_iso_info), played by xemu (EXT_EMU_DEFAULT).
+xbox_iso_game :: proc(fi: os.File_Info, label: string) -> (Game, bool) {
+	title, serial, ok := consoles.xbox_iso_info(fi.fullpath)
+	if !ok do return {}, false
+	g := rom_game(fi, label, .XBOX, serial, hash = false)
+	if title != "" {
+		delete(g.title)
+		g.title = strings.clone(title)
+	}
+	return g, true
+}
+
+// ======== PS Vita ========
+
+// PS Vita dumps (consoles/vita.odin): zipped (.vpk / .zip) or unzipped folders, played by Vita3K
+// (EXT_EMU_DEFAULT). The game is the dump itself (rom = the zip or the folder); its title ID is the
+// serial, its icon0.png the box art unless a cover beside it / from a plugin wins.
+
+Vita_Cached :: struct {
+	ok:       bool,
+	title:    string,
+	title_id: string,
+	icon:     []byte,
+	vitamin:  bool,
+}
+
+// "path|size|mtime" of a .vpk / .zip -> what it holds (also "not a Vita game"), so rescans never
+// reopen the zips.
+vita_zip_cache: map[string]Vita_Cached
+
+vita_zip_lookup :: proc(fi: os.File_Info) -> Vita_Cached {
+	key := fmt.tprintf("%s|%d|%v", fi.fullpath, fi.size, fi.modification_time)
+	if v, ok := vita_zip_cache[key]; ok do return v
+	info, ok := consoles.vita_zip_info(fi.fullpath)
+	v := Vita_Cached{ok = ok}
+	if ok {
+		v.title, v.title_id = strings.clone(info.title), strings.clone(info.title_id)
+		v.icon = slice.clone(info.icon)
+		v.vitamin = info.vitamin
+	}
+	vita_zip_cache[strings.clone(key)] = v
+	return v
+}
+
+vita_zip_game :: proc(fi: os.File_Info, label: string) -> (Game, bool) {
+	v := vita_zip_lookup(fi)
+	if !v.ok do return {}, false
+	return vita_game(fi, label, v.title, v.title_id, v.icon), true
+}
+
+vita_folder_game :: proc(fi: os.File_Info, label: string) -> (Game, bool) {
+	info, _, ok := consoles.vita_dir_info(fi.fullpath)
+	if !ok do return {}, false
+	return vita_game(fi, label, info.title, info.title_id, info.icon), true
+}
+
+vita_game :: proc(fi: os.File_Info, label, title, title_id: string, icon: []byte) -> Game {
+	g := rom_game(fi, label, .VITA, title_id, hash = false)
+	if title != "" && g.title == rom_display_title(g.rom_name) {
+		delete(g.title)
+		g.title = strings.clone(title)
+	}
+	if len(icon) == 0 || g.has_box || g.box_img.data != nil do return g // a cover beside it / from a plugin wins
+	art := rl.LoadImageFromMemory(".png", raw_data(icon), i32(len(icon)))
+	if art.data == nil do return g
+	if scan_deferred {
+		g.box_img = art
+	} else {
+		g.box, g.has_box = texture_from_image(art)
+		rl.UnloadImage(art)
+	}
+	return g
+}
+
+// A Vitamin dump (Vita3K refuses those): checked when played.
+vita_is_vitamin :: proc(path: string) -> bool {
+	if os.is_dir(path) {
+		info, _, ok := consoles.vita_dir_info(path)
+		return ok && info.vitamin
+	}
+	info, ok := consoles.vita_zip_info(path)
+	return ok && info.vitamin
+}
+
+// The focused 3DS ROM (temp), "" = none.
+n3ds_focused :: proc() -> string {
+	g: ^Game
+	#partial switch app.screen {
+	case .Main:
+		if len(app.drive_games) > 0 do g = &app.drive_games[clamp(app.selected_drive, 0, len(app.drive_games) - 1)]
+	case .Library:
+		if len(app.library_games) > 0 do g = &app.library_games[clamp(app.selected_lib, 0, len(app.library_games) - 1)]
+	}
+	if g == nil || g.platform != .N3DS || g.rom_path == "" do return ""
+	return g.rom_path
+}
+
+// A 3DS ROM's Game: SMDH title / publisher / icon when the ROM is decrypted, else the file name.
+n3ds_game :: proc(fi: os.File_Info, label: string) -> Game {
+	serial, title, publisher, art := consoles.n3ds_rom_info(fi.fullpath)
+	g := rom_game(fi, label, .N3DS, serial, hash = false)
+	if title != "" && g.title == rom_display_title(g.rom_name) {
+		delete(g.title)
+		g.title = strings.clone(title)
+	}
+	if publisher != "" do append(&g.info, Meta_Line{strings.clone("Publisher"), strings.clone(publisher)})
+	if art.data != nil {
+		if g.has_box || g.box_img.data != nil {
+			rl.UnloadImage(art) // a cover beside the ROM / from a plugin wins
+		} else if scan_deferred {
+			g.box_img = art
+		} else {
+			g.box, g.has_box = texture_from_image(art)
+			rl.UnloadImage(art)
+		}
+	}
+	return g
 }
 
 // serial: the image's own ID (GameCube / Wii) or disc serial, else the ROM's CRC32 (`hash`) or
@@ -686,215 +768,15 @@ rom_is_blank :: proc(path: string) -> bool {
 
 // A .cue whose first track holds a PlayStation filesystem (SYSTEM.CNF with BOOT=).
 cue_game :: proc(fi: os.File_Info, label: string) -> (Game, bool) {
-	if serial, ok := cue_ps1_serial(fi.fullpath); ok do return rom_game(fi, label, .PS1, serial, hash = false), true
-	if serial, ok := dc_image_serial(fi.fullpath); ok do return rom_game(fi, label, .DC, serial, hash = false), true
+	if serial, ok := consoles.cue_ps1_serial(fi.fullpath); ok do return rom_game(fi, label, .PS1, serial, hash = false), true
+	if serial, ok := consoles.dc_image_serial(fi.fullpath); ok do return rom_game(fi, label, .DC, serial, hash = false), true
 	return {}, false
 }
 
-// ---------------------------------------------------------------------------
-// Dreamcast disc images (.cue / .gdi): a data track starting with IP.BIN ("SEGA SEGAKATANA").
-
-Dc_Image_Track :: struct {
-	file:   string, // relative to the image's folder, or absolute
-	offset: i64,    // byte offset of the track's first sector in `file`
-	sector: i64,    // bytes per sector
-}
-
-// Product ID from IP.BIN ("DREAMCAST" if blank); ok = false when it isn't a Dreamcast image.
-dc_image_serial :: proc(path: string) -> (serial: string, ok: bool) {
-	data, err := os.read_entire_file(path, context.temp_allocator)
-	if err != nil || len(data) > 64 * 1024 do return
-	tracks := has_ext(path, ".gdi") ? dc_gdi_tracks(string(data)) : dc_cue_tracks(string(data))
-	dir := path[:len(path) - len(filepath.base(path))] // no allocation
-	for t in tracks {
-		p := filepath.is_abs(t.file) ? t.file : tjoin({dir, t.file})
-		f, ferr := os.open(p)
-		if ferr != nil do continue
-		buf: [0x100]u8
-		// raw sectors: MODE1 user data at 16, MODE2 form 1 at 24
-		users := t.sector == 2048 ? []i64{0} : []i64{16, 24}
-		for u in users {
-			n, _ := os.read_at(f, buf[:], t.offset + u)
-			if n == len(buf) && string(buf[:15]) == "SEGA SEGAKATANA" {
-				os.close(f)
-				s := strings.trim_space(string(buf[0x40:0x4A]))
-				if s == "" do s = "DREAMCAST"
-				return ascii_upper(s, context.temp_allocator), true
-			}
-		}
-		os.close(f)
-	}
-	return
-}
-
-// Data tracks of a .cue (temp). Tracks sharing one FILE get their INDEX 01 offset.
-dc_cue_tracks :: proc(text: string) -> []Dc_Image_Track {
-	out := make([dynamic]Dc_Image_Track, context.temp_allocator)
-	file := ""
-	sector: i64 = 0
-	it := text
-	for line in strings.split_lines_iterator(&it) {
-		l := strings.trim_space(line)
-		up := ascii_upper(l, context.temp_allocator)
-		switch {
-		case strings.has_prefix(up, "FILE "):
-			if names := cue_file_names(l); len(names) > 0 do file = names[0]
-		case strings.has_prefix(up, "TRACK "):
-			fields := strings.fields(up, context.temp_allocator)
-			sector = 0
-			if len(fields) >= 3 && fields[2] != "AUDIO" do sector = strings.has_suffix(fields[2], "/2048") ? 2048 : 2352
-		case strings.has_prefix(up, "INDEX 01 ") && sector != 0 && file != "":
-			msf := strings.split(strings.trim_space(l[9:]), ":", context.temp_allocator)
-			if len(msf) != 3 do continue
-			m, _ := strconv.parse_int(msf[0]); s, _ := strconv.parse_int(msf[1]); fr, _ := strconv.parse_int(msf[2])
-			append(&out, Dc_Image_Track{file, i64((m * 60 + s) * 75 + fr) * sector, sector})
-			sector = 0
-		}
-	}
-	return out[:]
-}
-
-// Data tracks of a .gdi (temp): "<n> <lba> <type 4=data> <sector size> <file> <offset>".
-dc_gdi_tracks :: proc(text: string) -> []Dc_Image_Track {
-	out := make([dynamic]Dc_Image_Track, context.temp_allocator)
-	it := text
-	for line in strings.split_lines_iterator(&it) {
-		t, ok := gdi_parse_line(line)
-		if ok && t.data do append(&out, Dc_Image_Track{t.file, 0, t.sector})
-	}
-	return out[:]
-}
-
-Gdi_Line :: struct {
-	file:   string,
-	sector: i64,
-	data:   bool,
-}
-
-gdi_parse_line :: proc(line: string) -> (t: Gdi_Line, ok: bool) {
-	l := strings.trim_space(line)
-	if l == "" do return
-	fields := strings.fields(l, context.temp_allocator)
-	if len(fields) < 5 do return
-	// the file name may be quoted and contain spaces
-	if a := strings.index_byte(l, '"'); a >= 0 {
-		b := strings.last_index_byte(l, '"')
-		if b <= a do return
-		t.file = l[a + 1:b]
-	} else do t.file = fields[4]
-	sz, _ := strconv.parse_int(fields[3])
-	t.sector = i64(sz)
-	t.data = fields[2] == "4"
-	return t, t.sector > 0
-}
-
-// Every file a .cue / .gdi image lists, relative to its folder (temp).
-disc_image_files :: proc(path: string) -> []string {
-	text, e := os.read_entire_file(path, context.temp_allocator)
-	if e != nil do return nil
-	if has_ext(path, ".cue") do return cue_file_names(string(text))
-	if !has_ext(path, ".gdi") do return nil
-	out := make([dynamic]string, context.temp_allocator)
-	it := string(text)
-	for line in strings.split_lines_iterator(&it) do if t, ok := gdi_parse_line(line); ok do append(&out, t.file)
-	return out[:]
-}
-
-// A PlayStation .iso (2048-byte sectors): SYSTEM.CNF BOOT2= is PS2, BOOT= PS1;
-// UMD_DATA.BIN ("ULUS-10041|...") is PSP.
-ps_iso_id :: proc(path: string) -> (platform: Retro_Platform, serial: string, ok: bool) {
-	f, err := os.open(path)
-	if err != nil do return
-	defer os.close(f)
-	read :: proc(ctx: rawptr, lba: u32, buf: []byte) -> bool {
-		n, e := os.read_at((^os.File)(ctx), buf, i64(lba) * ISO_SECTOR)
-		return e == nil && n == len(buf)
-	}
-	if cnf, found := iso_find_file(read, f, "SYSTEM.CNF", 64 * 1024, context.temp_allocator); found {
-		it := string(cnf)
-		for line in strings.split_lines_iterator(&it) {
-			k, _, v := strings.partition(line, "=")
-			k = strings.trim_space(k)
-			if k == "BOOT2" do platform, serial = .PS2, serial_from_boot(v)
-			else if k == "BOOT" && platform == .None do platform, serial = .PS1, serial_from_boot(v)
-		}
-		return platform, serial, serial != ""
-	}
-	if umd, found := iso_find_file(read, f, "UMD_DATA.BIN", 4096, context.temp_allocator); found {
-		id, _, _ := strings.partition(string(umd), "|")
-		id = strings.trim_space(id)
-		if id != "" do return .PSP, id, true
-	}
-	return
-}
-
-Cue_Bin :: struct {
-	f:      ^os.File,
-	sector: i64, // bytes per sector in the .bin
-	user:   i64, // offset of the 2048 user bytes inside a sector
-}
-
-// Reads SYSTEM.CNF out of the first track of a .cue's .bin; "" serial = not a PS1 disc.
-cue_ps1_serial :: proc(cue_path: string) -> (serial: string, ok: bool) {
-	data, err := os.read_entire_file(cue_path, context.temp_allocator)
-	if err != nil || len(data) > 64 * 1024 do return
-	files := cue_file_names(string(data))
-	if len(files) == 0 do return
-	bin_name := files[0]
-	mode: string
-	it := string(data)
-	for line in strings.split_lines_iterator(&it) {
-		up := ascii_upper(strings.trim_space(line), context.temp_allocator)
-		if strings.has_prefix(up, "TRACK ") {
-			fields := strings.fields(up, context.temp_allocator)
-			if len(fields) >= 3 do mode = fields[2]
-			break
-		}
-	}
-	cb := Cue_Bin{sector = 2352, user = 24}
-	switch mode {
-	case "MODE2/2352": // PS1 discs (XA)
-	case "MODE1/2352": cb.user = 16
-	case "MODE1/2048", "MODE2/2048": cb.sector, cb.user = 2048, 0
-	case: return
-	}
-	bin_path := filepath.is_abs(bin_name) ? bin_name : tjoin({filepath.dir(cue_path), bin_name})
-	f, ferr := os.open(bin_path)
-	if ferr != nil do return
-	defer os.close(f)
-	cb.f = f
-
-	read :: proc(ctx: rawptr, lba: u32, buf: []byte) -> bool {
-		cb := (^Cue_Bin)(ctx)
-		for i in 0 ..< len(buf) / ISO_SECTOR {
-			off := (i64(lba) + i64(i)) * cb.sector + cb.user
-			n, e := os.read_at(cb.f, buf[i * ISO_SECTOR:][:ISO_SECTOR], off)
-			if e != nil || n != ISO_SECTOR do return false
-		}
-		return true
-	}
-	cnf, found := iso_find_file(read, &cb, "SYSTEM.CNF", 64 * 1024, context.temp_allocator)
-	if !found do return
-	text := string(cnf)
-	for line in strings.split_lines_iterator(&text) {
-		k, _, v := strings.partition(line, "=")
-		if strings.trim_space(k) == "BOOT" do return serial_from_boot(v), true
-	}
-	return
-}
-
-// ---------------------------------------------------------------------------
-// ECM images ("Game.bin.ecm": a raw .bin with the sync / EDC / ECC bytes stripped).
-// Swanstation boots them itself; Saber only reads SYSTEM.CNF from the stream for the serial.
-
-ECM_SCAN_MAX_LBA :: 20_000 // SYSTEM.CNF sits near the start; never decode a whole disc
+// ECM images ("Game.bin.ecm", consoles/ps1.odin): Swanstation boots them itself; Saber only reads
+// SYSTEM.CNF from the stream for the serial.
 
 ecm_serial_cache: map[string]string // "path|size|mtime" -> serial
-
-is_letters :: proc(s: string) -> bool {
-	for ch in transmute([]u8)s do if !(ch >= 'A' && ch <= 'Z') do return false
-	return true
-}
 
 // A PS1 disc image in ECM form: serial from SYSTEM.CNF, else a "[SLUS-00123]" tag in the name.
 ecm_game :: proc(fi: os.File_Info, label: string) -> (Game, bool) {
@@ -903,161 +785,12 @@ ecm_game :: proc(fi: os.File_Info, label: string) -> (Game, bool) {
 	key := fmt.tprintf("%s|%d|%v", fi.fullpath, fi.size, fi.modification_time)
 	serial, ok := ecm_serial_cache[key]
 	if !ok {
-		serial, ok = ecm_ps1_serial(fi.fullpath)
-		if !ok do serial, ok = serial_from_name(inner)
+		serial, ok = consoles.ecm_ps1_serial(fi.fullpath)
+		if !ok do serial, ok = consoles.serial_from_name(inner)
 		if ok do ecm_serial_cache[strings.clone(key)] = strings.clone(serial)
 	}
 	if !ok do return {}, false
 	return rom_game(fi, label, .PS1, serial, hash = false, name = filepath.stem(inner)), true
-}
-
-// "Final Fantasy VII (E) (Disc 1) [SCES-00867]" -> "SCES-00867" (PlayStation-style tags only).
-serial_from_name :: proc(name: string) -> (string, bool) {
-	rest := name
-	for {
-		a := strings.index_byte(rest, '[')
-		if a < 0 do return "", false
-		b := strings.index_byte(rest[a:], ']')
-		if b < 0 do return "", false
-		tag := serial_from_boot(rest[a + 1:][:b - 1])
-		if len(tag) == 10 && tag[4] == '-' && is_letters(tag[:4]) do return strings.clone(tag, context.temp_allocator), true
-		rest = rest[a + b:]
-	}
-}
-
-Ecm_Stream :: struct {
-	f:     ^os.File,
-	buf:   [64 * 1024]u8,
-	n, at: int,
-	eof:   bool,
-}
-
-ecm_byte :: proc(e: ^Ecm_Stream) -> (u8, bool) {
-	if e.at >= e.n {
-		if e.eof do return 0, false
-		n, err := os.read(e.f, e.buf[:])
-		if n <= 0 || err != nil {
-			e.eof = true
-			return 0, false
-		}
-		e.n, e.at = n, 0
-	}
-	e.at += 1
-	return e.buf[e.at - 1], true
-}
-
-ecm_bytes :: proc(e: ^Ecm_Stream, dst: []u8) -> bool {
-	for i in 0 ..< len(dst) {
-		b, ok := ecm_byte(e)
-		if !ok do return false
-		dst[i] = b
-	}
-	return true
-}
-
-// Decodes the raw 2352-byte sectors of an ECM file from the start and copies the 2048 user
-// bytes (Mode 2 Form 1, offset 24) of sectors lba ..< lba + len(dst)/2048 into dst.
-// EDC / ECC are not rebuilt: only user data is ever read here.
-ecm_read_user :: proc(path: string, lba: int, dst: []u8) -> bool {
-	if lba + len(dst) / ISO_SECTOR > ECM_SCAN_MAX_LBA do return false
-	f, err := os.open(path)
-	if err != nil do return false
-	defer os.close(f)
-	e := new(Ecm_Stream, context.temp_allocator)
-	e.f = f
-	magic: [4]u8
-	if !ecm_bytes(e, magic[:]) || magic != {'E', 'C', 'M', 0} do return false
-
-	want_lo := i64(lba) * 2352
-	want_hi := want_lo + i64(len(dst) / ISO_SECTOR) * 2352
-	out: i64 // raw .bin offset of the next decoded byte
-	// copies the decoded bytes [at, at+len(chunk)) that fall on a wanted sector's user data
-	emit :: proc(chunk: []u8, at, want_lo: i64, dst: []u8) {
-		for i in 0 ..< len(chunk) {
-			pos := at + i64(i) - want_lo
-			if pos < 0 do continue
-			sec, in_sec := pos / 2352, pos % 2352
-			if in_sec < 24 || in_sec >= 24 + ISO_SECTOR do continue
-			d := int(sec) * ISO_SECTOR + int(in_sec - 24)
-			if d < len(dst) do dst[d] = chunk[i]
-		}
-	}
-	sector: [2352]u8
-	for out < want_hi {
-		c, ok := ecm_byte(e)
-		if !ok do return false
-		kind := c & 3
-		num := u32(c >> 2) & 0x1F
-		bits: uint = 5
-		for c & 0x80 != 0 {
-			if c, ok = ecm_byte(e); !ok do return false
-			num |= u32(c & 0x7F) << bits
-			bits += 7
-		}
-		if num == 0xFFFFFFFF do return false
-		count := i64(num) + 1
-		for _ in 0 ..< count {
-			if out >= want_hi do return true
-			chunk: []u8
-			switch kind {
-			case 0: // literal byte
-				b, bok := ecm_byte(e)
-				if !bok do return false
-				sector[0] = b
-				chunk = sector[:1]
-			case 1: // Mode 1 sector: address (3) + data (2048)
-				sector = {}
-				if !ecm_bytes(e, sector[12:15]) || !ecm_bytes(e, sector[16:16 + 2048]) do return false
-				sector[15] = 1
-				chunk = sector[:]
-			case 2: // Mode 2 Form 1 (2336 bytes, no sync/header): subheader (4) + data (2048)
-				sector = {}
-				if !ecm_bytes(e, sector[0:4]) || !ecm_bytes(e, sector[8:8 + 2048]) do return false
-				copy(sector[4:8], sector[0:4])
-				chunk = sector[:2336]
-			case 3: // Mode 2 Form 2: subheader (4) + data (2324)
-				sector = {}
-				if !ecm_bytes(e, sector[0:4]) || !ecm_bytes(e, sector[8:8 + 2324]) do return false
-				copy(sector[4:8], sector[0:4])
-				chunk = sector[:2336]
-			}
-			if out + i64(len(chunk)) > want_lo do emit(chunk, out, want_lo, dst)
-			out += i64(len(chunk))
-		}
-	}
-	return true
-}
-
-ecm_ps1_serial :: proc(path: string) -> (serial: string, ok: bool) {
-	read :: proc(ctx: rawptr, lba: u32, buf: []byte) -> bool {
-		return ecm_read_user((^string)(ctx)^, int(lba), buf)
-	}
-	p := path
-	cnf, found := iso_find_file(read, &p, "SYSTEM.CNF", 64 * 1024, context.temp_allocator)
-	if !found do return
-	text := string(cnf)
-	for line in strings.split_lines_iterator(&text) {
-		k, _, v := strings.partition(line, "=")
-		if strings.trim_space(k) == "BOOT" do return serial_from_boot(v), true
-	}
-	return
-}
-
-// The FILE entries of a .cue, in order (temp): `FILE "Game (Track 1).bin" BINARY`.
-cue_file_names :: proc(cue_text: string) -> []string {
-	names := make([dynamic]string, context.temp_allocator)
-	it := cue_text
-	for line in strings.split_lines_iterator(&it) {
-		l := strings.trim_space(line)
-		if !strings.has_prefix(ascii_upper(l, context.temp_allocator), "FILE ") do continue
-		if a := strings.index_byte(l, '"'); a >= 0 {
-			if b := strings.last_index_byte(l, '"'); b > a do append(&names, l[a + 1:b])
-		} else {
-			fields := strings.fields(l, context.temp_allocator)
-			if len(fields) >= 2 do append(&names, fields[1])
-		}
-	}
-	return names[:]
 }
 
 rom_crc :: proc(fi: os.File_Info) -> string {
@@ -1069,7 +802,7 @@ rom_crc :: proc(fi: os.File_Info) -> string {
 	defer delete(data)
 	body := data
 	// SNES copier header: No-Intro hashes the ROM without it
-	if has_ext(fi.name, ".sfc", ".smc") && len(body) % 1024 == 512 do body = body[512:]
+	if has_ext(fi.name, ".sfc", ".smc") do body = consoles.snes_rom_body(body)
 	v := fmt.aprintf("%08X", hash.crc32(body))
 	rom_crc_cache[strings.clone(key)] = v
 	return v
@@ -1198,12 +931,12 @@ shell_app_launch :: proc(a: ^Shell_App) -> (ok: bool, detached: bool, err: strin
 	// own copies: preconfig and the session free the temp allocator
 	exe_path = strings.clone(exe_path)
 	defer delete(exe_path)
-	app_script_begin(exe_path, a.dir)
+	_ = app_script_begin(exe_path, a.dir)
 	defer app_script_end()
-	cmd := exe_command(exe_path, strings.trim_space(a.args))
-	pi, created := spawn_process(exe_path, cmd, filepath.dir(exe_path))
+	cmd := platforms.exe_command(exe_path, strings.trim_space(a.args))
+	pi, created := platforms.spawn_process(exe_path, cmd, filepath.dir(exe_path))
 	if !created do return false, false, fmt.tprintf("Could not launch %s", a.title)
-	if is_steam_exe(exe_path) do open_steam_big_picture()
+	if is_steam_exe(exe_path) do platforms.open_steam_big_picture()
 	_, detached = run_session(pi, .App, a.title, filepath.base(exe_path))
 	return true, detached, ""
 }
@@ -1235,8 +968,7 @@ toggle_autostart_app :: proc(a: ^Shell_App) {
 
 autostart_app_on_login :: proc() {
 	if app.settings.autostart_app == "" || app.settings.launch_mode == .Standalone do return
-	if reg_read_sz(VOLATILE_ENV, AUTOSTART_DONE_VALUE) != "" do return
-	_ = reg_write_sz(VOLATILE_ENV, AUTOSTART_DONE_VALUE, "1")
+	if !platforms.once_per_login(AUTOSTART_DONE_VALUE) do return
 	for &a, i in app.shell_apps {
 		if app_is_autostart(&a) {
 			app.selected_app = i
@@ -1504,7 +1236,9 @@ draw_app_menu :: proc(w, h: f32) {
 //
 //   preconfig      = function(ctx) end   -- before every start (opened from APPS, or as a game's emulator)
 //                                         -- ctx = { exe, exe_dir, rom, platform, title, serial }; the game
-//                                         -- fields only when it plays one (ext_emu_play)
+//                                         -- fields only when it plays one (ext_emu_play). Playing a game,
+//                                         -- it may return a string: this start's arguments in place of
+//                                         -- the platform's template ({rom} is still replaced)
 //   actions        = { { name=, description=, Do=function() return "status" end }, ... }
 //                                         -- out of app: "<name> Settings" in the APPS actions menu
 //   in_app_actions = { ... }              -- while it runs: "<name> Options" in the Home-button overlay
@@ -1512,12 +1246,31 @@ draw_app_menu :: proc(w, h: f32) {
 //   freeze_in_overlay = true | function() return bool end
 //                                         -- suspend the app's processes while the overlay is open
 //                                         -- (nothing runs, no pad / key input reaches it)
+//   boot_error     = function(ctx) return "why" end
+//                                         -- playing a game: why it didn't start, shown in an alert (nil =
+//                                         -- no problem / no idea). ctx as for preconfig, plus `state`:
+//                                         --   "start"   after preconfig, before the emulator runs: a
+//                                         --             message stops the start
+//                                         --   "running" every second for its first BOOT_WATCH_SEC: a
+//                                         --             message closes the emulator (it failed and sits on
+//                                         --             its own error box). ctx.windows = the titles of
+//                                         --             its visible windows (that error box's caption)
+//                                         --   "ended"   it closed by itself within BOOT_WATCH_SEC
+//                                         --             (ctx.seconds it ran, ctx.exit_code)
+//                                         -- Without one (or when it says nothing), an emulator that dies
+//                                         -- early with an error code still gets an alert.
 //
 // Either list may be a function returning the list, asked each time its menu opens, so rows can show
 // state ("Console Mode: Docked"). The script gets the full plugin API (lua_saber_state) plus APP_EXE
 // (the resolved exe, "" = unknown); PLUGIN_DIR = its folder, SAVE_DIR = APP/savedata/apps/<Folder>/.
 // Calls run under the Lua watchdog. One state at a time: launches and the APPS menu load it fresh
 // (edits apply without a restart); the overlay keeps the one preconfig ran in.
+
+// An environment variable an app script set (Set_Env), with the value it had before.
+App_Script_Env :: struct {
+	name, old: string, // heap
+	had:       bool,
+}
 
 App_Script_Action :: struct {
 	ref:  c.int, // Do, in the state's registry
@@ -1533,6 +1286,7 @@ app_script: struct {
 	live_exe:   string,                     // its exe (heap)
 	in_overlay: bool,                       // an in-app action runs: Send_Keys queues
 	keys:       [dynamic]string,            // queued Send_Keys (heap)
+	env:        [dynamic]App_Script_Env,    // Set_Env calls of the live script, undone at its end
 }
 
 // app.lua of an app: in its .toml's folder (unless that's APP/apps itself), else the nearest folder above
@@ -1617,8 +1371,9 @@ app_script_pcall :: proc(L: ^lua_State, nargs, nresults: c.int, what: string) ->
 }
 
 // Before an app starts: loads its script (if any), runs preconfig and remembers it for the overlay.
-// `g` = the game it is about to play (external emulators), nil = opened on its own.
-app_script_begin :: proc(exe, toml_dir: string, g: ^Game = nil) {
+// `g` = the game it is about to play (external emulators), nil = opened on its own. args = the
+// arguments preconfig returned for this start (temp; "" = none).
+app_script_begin :: proc(exe, toml_dir: string, g: ^Game = nil) -> (args: string) {
 	app_script_end()
 	path := app_script_find(exe, toml_dir)
 	if path == "" do return
@@ -1630,7 +1385,19 @@ app_script_begin :: proc(exe, toml_dir: string, g: ^Game = nil) {
 	defer lua_settop(L, top)
 	lua_getglobal(L, "APP")
 	if lua_getfield(L, -1, "preconfig") != LUA_TFUNCTION do return
-	lua_createtable(L, 0, 6)
+	app_script_push_ctx(L, exe, g)
+	ok, err := app_script_pcall(L, 1, 1, "preconfig")
+	if !ok {
+		set_status("%s setup failed: %s", app_script.name, err)
+		return
+	}
+	if g != nil && lua_type(L, -1) == LUA_TSTRING do args = strings.clone(lua_string(L, -1), context.temp_allocator)
+	return
+}
+
+// The ctx table preconfig / boot_error get.
+app_script_push_ctx :: proc(L: ^lua_State, exe: string, g: ^Game) {
+	lua_createtable(L, 0, 10)
 	push_field(L, "exe", exe)
 	push_field(L, "exe_dir", filepath.dir(exe))
 	if g != nil {
@@ -1640,7 +1407,35 @@ app_script_begin :: proc(exe, toml_dir: string, g: ^Game = nil) {
 		push_field(L, "serial", g.disc_serial)
 		ext_emu_push_mods(L, g)
 	}
-	if ok, err := app_script_pcall(L, 1, 0, "preconfig"); !ok do set_status("%s setup failed: %s", app_script.name, err)
+}
+
+// The running app script's boot_error for `state` ("start", "running", "ended"): why the game didn't
+// start (temp), "" = no problem, no idea, or no such function.
+app_script_boot_error :: proc(g: ^Game, state: string, seconds := 0, exit_code: u32 = 0, windows: []string = nil) -> string {
+	L := app_script.L
+	if L == nil || app_script.live == "" do return ""
+	top := lua_gettop(L)
+	defer lua_settop(L, top)
+	lua_getglobal(L, "APP")
+	if lua_type(L, -1) != LUA_TTABLE || lua_getfield(L, -1, "boot_error") != LUA_TFUNCTION do return ""
+	app_script_push_ctx(L, app_script.live_exe, g)
+	push_field(L, "state", state)
+	if state == "running" {
+		lua_createtable(L, c.int(len(windows)), 0)
+		for t, i in windows {
+			lua_pushstring(L, text_cs(t))
+			lua_rawseti(L, -2, i64(i + 1))
+		}
+		lua_setfield(L, -2, "windows")
+	}
+	if state == "ended" {
+		lua_pushinteger(L, i64(seconds))
+		lua_setfield(L, -2, "seconds")
+		lua_pushinteger(L, i64(exit_code))
+		lua_setfield(L, -2, "exit_code")
+	}
+	if ok, _ := app_script_pcall(L, 1, 1, "boot_error"); !ok || lua_type(L, -1) != LUA_TSTRING do return ""
+	return strings.clone(strings.trim_space(lua_string(L, -1)), context.temp_allocator)
 }
 
 // ctx.mods for an emulator's preconfig: every file mod Saber's Mods menu has for the game,
@@ -1676,6 +1471,13 @@ app_script_end :: proc() {
 	app_script_close()
 	for k in app_script.keys do delete(k)
 	clear(&app_script.keys)
+	for e in app_script.env {
+		if e.had do os.set_env(e.name, e.old)
+		else do os.unset_env(e.name)
+		delete(e.name)
+		delete(e.old)
+	}
+	clear(&app_script.env)
 }
 
 // Fills app_script.actions from APP[field] (a list, or a function returning one). Count of actions.
@@ -1747,11 +1549,11 @@ app_script_live_flag :: proc(field: cstring) -> bool {
 // Presses the keys queued by an in-app action (the app has the focus again).
 app_script_press_keys :: proc() {
 	if len(app_script.keys) == 0 do return
-	sleep_ms(120) // let the app take the focus before the keys arrive
+	platforms.sleep_ms(120) // let the app take the focus before the keys arrive
 	for k in app_script.keys {
-		if !send_keys(k) do plugin_logf("app %s: Send_Keys: unknown keys \"%s\"", app_script.name, k)
+		if !platforms.send_keys(k) do plugin_logf("app %s: Send_Keys: unknown keys \"%s\"", app_script.name, k)
 		delete(k)
-		sleep_ms(40)
+		platforms.sleep_ms(40)
 	}
 	clear(&app_script.keys)
 }
@@ -1772,7 +1574,7 @@ VIDEO_EXTS :: []string{".mp4", ".mkv", ".avi", ".mov", ".wmv", ".webm", ".m4v", 
 movie_player_label: string
 
 scan_movies :: proc(out: ^[dynamic]Movie, movies_dir: string) {
-	_, _, movie_player_label, _ = movie_player()
+	_, _, movie_player_label, _ = platforms.movie_player()
 	fis, _ := list_dir(movies_dir)
 	for fi in fis {
 		base := fi.name if fi.name != "" else filepath.base(fi.fullpath)
@@ -1825,29 +1627,29 @@ movie_load_thumb :: proc(m: ^Movie) {
 }
 
 extract_movie_thumb :: proc(video_path, dest_png: string) -> bool {
-	return extract_thumb_shell(video_path, dest_png) || extract_thumb_ffmpeg(video_path, dest_png) || extract_thumb_vlc(video_path, dest_png)
+	return platforms.extract_thumb_shell(video_path, dest_png) || extract_thumb_ffmpeg(video_path, dest_png) || extract_thumb_vlc(video_path, dest_png)
 }
 
 extract_thumb_ffmpeg :: proc(video_path, dest_png: string) -> bool {
-	exe := find_ffmpeg_exe() or_return
+	exe := platforms.find_ffmpeg_exe() or_return
 	// 8 s in first; short clips: 1 s in
 	for seek in ([2]string{"-ss 8", "-ss 1"}) {
-		cmd := fmt.tprintf("%s -y %s -i %s -frames:v 1 -vf scale=640:-2 -q:v 4 %s", quote_arg(exe), seek, quote_arg(video_path), quote_arg(dest_png))
-		if run_hidden_process(exe, cmd, 20000) do return os.exists(dest_png)
+		cmd := fmt.tprintf("%s -y %s -i %s -frames:v 1 -vf scale=640:-2 -q:v 4 %s", platforms.quote_arg(exe), seek, platforms.quote_arg(video_path), platforms.quote_arg(dest_png))
+		if platforms.run_hidden_process(exe, cmd, 20000) do return os.exists(dest_png)
 	}
 	return false
 }
 
 extract_thumb_vlc :: proc(video_path, dest_png: string) -> bool {
-	exe := find_vlc_exe() or_return
+	exe := platforms.find_vlc_exe() or_return
 	out_dir := filepath.dir(dest_png)
 	cmd := fmt.tprintf(
 		"%s -I dummy --dummy-quiet --no-audio --no-video-title-show --video-filter=scene --scene-format=png --scene-ratio=100000 --scene-prefix=thumb --scene-replace --scene-path=%s --start-time=8 --stop-time=9 --run-time=1 --play-and-exit %s",
-		quote_arg(exe),
-		quote_arg(out_dir),
-		quote_arg(video_path),
+		platforms.quote_arg(exe),
+		platforms.quote_arg(out_dir),
+		platforms.quote_arg(video_path),
 	)
-	_ = run_hidden_process(exe, cmd, 25000)
+	_ = platforms.run_hidden_process(exe, cmd, 25000)
 	for name in ([]string{"thumb.png", "thumb00001.png", "thumb00000.png"}) {
 		if c := tjoin({out_dir, name}); os.exists(c) {
 			if c != dest_png do _ = os.rename(c, dest_png)
@@ -1863,10 +1665,10 @@ unload_all_movies :: proc() {
 
 movie_launch :: proc(m: ^Movie) -> (ok: bool, err: string) {
 	if m == nil || m.path == "" || !os.exists(m.path) do return false, "Movie file missing"
-	exe, prefix, player_name, found := movie_player()
-	if !found do return false, MOVIE_PLAYER_HINT
-	cmd := fmt.tprintf("%s %s %s", quote_arg(exe), prefix, quote_arg(m.path))
-	pi, created := spawn_process(exe, cmd, filepath.dir(exe))
+	exe, prefix, player_name, found := platforms.movie_player()
+	if !found do return false, platforms.MOVIE_PLAYER_HINT
+	cmd := fmt.tprintf("%s %s %s", platforms.quote_arg(exe), prefix, platforms.quote_arg(m.path))
+	pi, created := platforms.spawn_process(exe, cmd, filepath.dir(exe))
 	if !created do return false, fmt.tprintf("Could not start %s", player_name)
 	run_session(pi, .Movie, m.title, filepath.base(exe))
 	return true, ""
@@ -1887,22 +1689,35 @@ MAX_TRACKED :: 64
 Session :: struct {
 	kind:          Launch_Kind,
 	title:         string,
-	handle:        Proc_Handle,
+	handle:        platforms.Proc_Handle,
 	pid:           u32,
 	exe_name:      string, // also track stray processes with this name (launchers that re-spawn)
 	pids:          [MAX_TRACKED]u32,
 	pid_count:     int,
 	started:       f64,
-	main_hwnd:     Window_Handle,
+	main_hwnd:     platforms.Window_Handle,
 	seen_window:   bool,
 	windowless_at: f64,
 	gone_at:       f64,
 	focus_tries:   int,
 	refocus_at:    f64,
 	detached:      bool, // user chose "Return to Saber" while it keeps running
+	quit:          bool, // user chose "Quit" in the overlay
+}
+
+// An external emulator's start, watched for a failed boot (ext_emu_play, app script boot_error).
+BOOT_WATCH_SEC :: 60
+
+Boot_Watch :: struct {
+	g:         ^Game,
+	next_at:   f64,
+	error:     string, // heap: why the game didn't start (Saber closed the emulator), "" = none seen
+	quit:      bool,   // the player quit it from the overlay
+	exit_code: u32,    // the launched process's, once it ended
 }
 
 POLL_MS :: 33
+VCURSOR_POLL_MS :: 8
 TRACK_INTERVAL :: 0.25
 EXIT_GRACE :: 0.7
 // Apps like Steam/Discord drop to the tray instead of exiting; treat "no windows" as closed.
@@ -1914,7 +1729,7 @@ REFOCUS_SEC :: 1.0
 // Blocks until the launched program (and anything it spawned) is gone, or the
 // user leaves it from the Home-button overlay. Returns seconds spent, and whether
 // it was left running.
-run_session :: proc(pi: Proc_Info, kind: Launch_Kind, title, exe_name: string) -> (seconds: int, detached: bool) {
+run_session :: proc(pi: platforms.Proc_Info, kind: Launch_Kind, title, exe_name: string, watch: ^Boot_Watch = nil) -> (seconds: int, detached: bool) {
 	// own copies: the loop below frees the temp allocator the caller's may live in
 	title, exe_name := strings.clone(title), strings.clone(exe_name)
 	defer delete(title)
@@ -1922,23 +1737,26 @@ run_session :: proc(pi: Proc_Info, kind: Launch_Kind, title, exe_name: string) -
 	s := Session{
 		kind     = kind,
 		title    = title,
-		handle   = proc_handle(pi),
-		pid      = proc_pid(pi),
+		handle   = platforms.proc_handle(pi),
+		pid      = platforms.proc_pid(pi),
 		exe_name = exe_name,
 		started  = rl.GetTime(),
 	}
 	s.pids[0] = s.pid
 	s.pid_count = 1
-	defer proc_release(pi)
+	defer platforms.proc_release(pi)
 
 	defer splash_end()
 	if !splash.active {
 		sfx_start()
 		theme_pause_for_game()
 	}
-	allow_foreground()
-	if !splash.active do hide_for_child()
+	platforms.allow_foreground()
+	if !splash.active do platforms.hide_for_child()
 	guide_reset()
+	// a virtual cursor turned on for this program (vcursor.odin) goes off with it
+	vcursor_was_on := vcursor.on
+	defer if vcursor.on && !vcursor_was_on do vcursor_set(false)
 
 	next_track: f64 = 0
 	for {
@@ -1946,9 +1764,10 @@ run_session :: proc(pi: Proc_Info, kind: Launch_Kind, title, exe_name: string) -
 		if now >= next_track {
 			next_track = now + TRACK_INTERVAL
 			if session_tick(&s, now) do break
+			if watch != nil && session_boot_failed(&s, watch, now) do break
 			// keep the splash up until the game has a window to cover the desktop
 			if splash.active && splash_intro_done() && (s.seen_window || now - s.started >= SPLASH_MAX_SEC) {
-				hide_for_child()
+				platforms.hide_for_child()
 				splash_end()
 			}
 		}
@@ -1961,15 +1780,34 @@ run_session :: proc(pi: Proc_Info, kind: Launch_Kind, title, exe_name: string) -
 			splash_frame() // paced by vsync; pumps messages
 			continue
 		}
-		hide_for_child()
-		msg_wait(s.handle, POLL_MS)
+		platforms.hide_for_child()
+		vcursor_update()
+		// the virtual cursor needs a smooth rate; otherwise idle at POLL_MS
+		platforms.msg_wait(s.handle, vcursor.on ? VCURSOR_POLL_MS : POLL_MS)
 		free_all(context.temp_allocator)
 	}
 
-	restore_after_child()
+	if watch != nil {
+		watch.quit = s.quit
+		if code, done := platforms.proc_exit_code(s.handle); done do watch.exit_code = code
+	}
+	platforms.restore_after_child()
 	theme_resume_after_game()
 	eat_input()
 	return int(rl.GetTime() - s.started), s.detached
+}
+
+// While the game boots, asks the app script's boot_error once a second; when it names a failure the
+// emulator is closed (it would sit on its own error box) and the session ends.
+session_boot_failed :: proc(s: ^Session, w: ^Boot_Watch, now: f64) -> bool {
+	if now - s.started >= BOOT_WATCH_SEC || now < w.next_at do return false
+	w.next_at = now + 1
+	why := app_script_boot_error(w.g, "running", windows = platforms.pids_window_titles(s.pids[:s.pid_count]))
+	if why == "" do return false
+	w.error = strings.clone(why)
+	session_refresh_pids(s)
+	platforms.pids_kill(s.pids[:s.pid_count], s.handle)
+	return true
 }
 
 // Returns true when the session is over.
@@ -1981,30 +1819,30 @@ session_tick :: proc(s: ^Session, now: f64) -> bool {
 	}
 	s.gone_at = 0
 
-	hwnd := session_find_window(s)
+	hwnd := platforms.pids_main_window(s.pids[:s.pid_count])
 	if hwnd != nil {
 		s.main_hwnd = hwnd
 		s.seen_window = true
 		s.windowless_at = 0
 		// Without Explorer nobody hands focus to a new window; exclusive-fullscreen
 		// games render black or flicker if they start in the background.
-		fg := foreground_window()
+		fg := platforms.foreground_window()
 		if now - s.started < FOCUS_WINDOW_SEC && !session_owns_window(s, fg) && s.focus_tries < 20 {
 			s.focus_tries += 1
-			force_foreground(hwnd)
-		} else if app.in_shell && s.kind == .Game && (fg == nil || fg == native_hwnd()) && now >= s.refocus_at {
+			platforms.force_foreground(hwnd)
+		} else if app.in_shell && s.kind == .Game && (fg == nil || fg == platforms.native_hwnd()) && now >= s.refocus_at {
 			// No taskbar to click back into the game: when focus fell to nobody (a launcher
 			// or popup closed) or to Saber's hidden window, hand it back. A background game
 			// gets throttled by Windows, and many pause or drop frames when unfocused.
 			s.refocus_at = now + REFOCUS_SEC
-			force_foreground(hwnd)
+			platforms.force_foreground(hwnd)
 		}
 	} else if s.kind == .App {
 		if s.seen_window {
 			if s.windowless_at == 0 do s.windowless_at = now
 			return now - s.windowless_at >= APP_WINDOWLESS_SEC
 		}
-		root_done := !proc_alive(s.handle)
+		root_done := !platforms.proc_alive(s.handle)
 		return root_done && now - s.started >= APP_NEVER_SHOWN_SEC
 	}
 	return false
@@ -2020,9 +1858,9 @@ generic_wait_exe :: proc(name: string) -> bool {
 // Track the root, its live descendants (including orphans whose parent we already
 // knew) and same-named processes, using one snapshot per tick.
 session_refresh_pids :: proc(s: ^Session) {
-	rows: [1024]Proc_Row
+	rows: [1024]platforms.Proc_Row
 	match_name := s.exe_name != "" && !generic_wait_exe(s.exe_name) ? s.exe_name : ""
-	count := snapshot_processes(rows[:], match_name)
+	count := platforms.snapshot_processes(rows[:], match_name)
 	if count < 0 do return
 
 	known := s.pids
@@ -2036,7 +1874,7 @@ session_refresh_pids :: proc(s: ^Session) {
 	next: [MAX_TRACKED]u32
 	n := 0
 	self := u32(os.get_pid())
-	root_alive := proc_alive(s.handle)
+	root_alive := platforms.proc_alive(s.handle)
 	if root_alive {
 		next[0] = s.pid
 		n = 1
@@ -2065,9 +1903,9 @@ session_owns_pid :: proc(s: ^Session, pid: u32) -> bool {
 	return false
 }
 
-session_owns_window :: proc(s: ^Session, hwnd: Window_Handle) -> bool {
+session_owns_window :: proc(s: ^Session, hwnd: platforms.Window_Handle) -> bool {
 	if hwnd == nil do return false
-	return session_owns_pid(s, window_pid(hwnd))
+	return session_owns_pid(s, platforms.window_pid(hwnd))
 }
 
 // ---------------------------------------------------------------------------
@@ -2077,7 +1915,7 @@ session_owns_window :: proc(s: ^Session, hwnd: Window_Handle) -> bool {
 guide_was_down: bool
 
 guide_down :: proc() -> bool {
-	down := xinput_guide_down()
+	down := platforms.xinput_guide_down()
 	for i in 0 ..< MAX_PADS {
 		if rl.IsGamepadAvailable(i32(i)) && rl.IsGamepadButtonDown(i32(i), .MIDDLE) do down = true
 	}
@@ -2104,6 +1942,7 @@ Pause_Choice :: enum {
 	Resume,
 	Home,
 	Options, // the app script's in_app_actions (only when it has some)
+	Cursor,  // virtual cursor on / off after the overlay (vcursor.odin); also Y
 	Quit,
 }
 
@@ -2111,6 +1950,7 @@ PAUSE_CHOICE_ICONS := [Pause_Choice]Menu_Icon {
 	.Resume  = .Play,
 	.Home    = .Home,
 	.Options = .Settings,
+	.Cursor  = .Pointer,
 	.Quit    = .Power,
 }
 
@@ -2119,6 +1959,7 @@ pause_label :: proc(s: ^Session, c: Pause_Choice) -> string {
 	case .Resume:  return "Resume"
 	case .Home:    return "Return to Saber"
 	case .Options: return fmt.tprintf("%s Options", app_script.name)
+	case .Cursor:  return pause.cursor ? "Virtual Cursor: On" : "Virtual Cursor: Off"
 	case .Quit:
 		if s.kind == .App do return "Close App"
 		if s.kind == .Movie do return "Stop Movie"
@@ -2134,6 +1975,8 @@ pause: struct {
 	main_sel: int,  // the main list's row while sub is open
 	note:     [256]u8,
 	note_len: int,  // last action's status, shown as the subtitle
+	cursor:   bool, // the virtual cursor once the overlay closes (it rests while the overlay is up)
+	clicked:  bool, // a row was clicked while drawing: acted on next frame (input_poll clears input)
 }
 
 pause_set_note :: proc(msg: string) {
@@ -2142,9 +1985,9 @@ pause_set_note :: proc(msg: string) {
 
 // Shows Saber on top of the running program. Returns true when the session should end.
 pause_menu :: proc(s: ^Session) -> bool {
-	target := foreground_window()
+	target := platforms.foreground_window()
 	if !session_owns_window(s, target) do target = s.main_hwnd
-	shot, has_shot := capture_screen()
+	shot, has_shot := platforms.capture_screen()
 	defer if has_shot {
 		rl.UnloadTexture(shot)
 	}
@@ -2155,16 +1998,16 @@ pause_menu :: proc(s: ^Session) -> bool {
 	if app_script_live_flag("freeze_in_overlay") {
 		session_refresh_pids(s)
 		frozen = s^
-		session_freeze(&frozen, true)
+		platforms.pids_freeze(frozen.pids[:frozen.pid_count], true)
 	}
 	thaw :: proc(f: ^Session) {
 		if f.pid_count == 0 do return
-		session_freeze(f, false)
+		platforms.pids_freeze(f.pids[:f.pid_count], false)
 		f.pid_count = 0
 	}
 	defer thaw(&frozen)
 
-	show_window_on_top(true)
+	platforms.show_window_on_top(true)
 	sfx_click()
 	app.pause_sel = 0
 	app.pause_t = 0
@@ -2173,13 +2016,23 @@ pause_menu :: proc(s: ^Session) -> bool {
 	clear(&pause.rows)
 	append(&pause.rows, Pause_Choice.Resume, Pause_Choice.Home)
 	if app_script_live_actions() > 0 do append(&pause.rows, Pause_Choice.Options)
+	if s.kind != .Movie do append(&pause.rows, Pause_Choice.Cursor)
 	append(&pause.rows, Pause_Choice.Quit)
+	// the virtual cursor rests while the overlay is up: the pad drives the overlay as usual
+	pause.cursor = vcursor.on
+	cursor_toggled := false
+	vcursor_suspend(true)
+	pause.clicked = false
 	closing_at: f64 = 0
 	done := false
 	end_session := false
 
 	for !done {
 		input_poll()
+		if pause.clicked { // a click last frame (draw_pause_overlay): same path as the pad's A
+			pause.clicked = false
+			input.confirm = true
+		}
 		now := rl.GetTime()
 
 		if closing_at != 0 {
@@ -2187,7 +2040,7 @@ pause_menu :: proc(s: ^Session) -> bool {
 			if s.pid_count == 0 {
 				done, end_session = true, true
 			} else if now - closing_at > 3 {
-				session_kill(s)
+				platforms.pids_kill(s.pids[:s.pid_count], s.handle)
 				done, end_session = true, true
 			}
 		} else if pause.sub {
@@ -2221,11 +2074,16 @@ pause_menu :: proc(s: ^Session) -> bool {
 				}
 			}
 		} else {
-			if !proc_alive(s.handle) {
+			if !platforms.proc_alive(s.handle) {
 				session_refresh_pids(s)
 				if s.pid_count == 0 do done, end_session = true, true
 			}
 			nav_list(&app.pause_sel, len(pause.rows))
+			// Y toggles the virtual cursor
+			if s.kind != .Movie && input.extra {
+				for c, i in pause.rows do if c == .Cursor do app.pause_sel = i
+				input.confirm = true
+			}
 			if guide_pressed(false) || input.cancel || input.power {
 				app.pause_sel = 0 // Resume
 				input.confirm = true
@@ -2242,11 +2100,18 @@ pause_menu :: proc(s: ^Session) -> bool {
 					app.pause_sel = 0
 					pause.note_len = 0
 					sfx_click()
+				case .Cursor:
+					// back to the program either way: on = to use the cursor there, off = to play
+					pause.cursor = !pause.cursor
+					cursor_toggled = true
+					sfx_click()
+					done = true
 				case .Quit:
+					s.quit = true
 					sfx_back()
 					thaw(&frozen) // a frozen program can't answer WM_CLOSE
 					session_refresh_pids(s)
-					session_close(s)
+					platforms.pids_close(s.pids[:s.pid_count])
 					closing_at = now
 				}
 			}
@@ -2262,12 +2127,18 @@ pause_menu :: proc(s: ^Session) -> bool {
 
 	thaw(&frozen) // before the program gets the focus / queued keys back
 	if !end_session {
-		hide_for_child()
-		force_foreground(target)
+		platforms.hide_for_child()
+		platforms.force_foreground(target)
 		app_script_press_keys()
 	} else {
 		for k in app_script.keys do delete(k)
 		clear(&app_script.keys)
+	}
+	// the virtual cursor back as it was, or as the overlay's row / Y left it
+	switch {
+	case cursor_toggled && pause.cursor:  vcursor_set(true)
+	case cursor_toggled && !pause.cursor: vcursor_suspend(false); vcursor_set(false) // closes its keyboard, says so
+	case pause.cursor:                    vcursor_suspend(false)
 	}
 	return end_session
 }
@@ -2300,9 +2171,13 @@ draw_pause_overlay :: proc(s: ^Session, shot: rl.Texture2D, has_shot: bool, w, h
 	if closing do sub = "Closing…"
 	if clicked := draw_modal_menu(title, sub, labels, app.pause_sel, app.pause_t, w, h, !closing, icons = icons); clicked >= 0 {
 		app.pause_sel = clicked
-		input.confirm = true // handled next frame through the same path as the pad
+		pause.clicked = true // handled next frame through the same path as the pad (pause_menu)
 	}
-	draw_hints(w, h, []Hint{{"A", "Select"}, {"B", pause.sub ? "Back" : "Resume"}})
+	if pause.sub || s.kind == .Movie {
+		draw_hints(w, h, []Hint{{"A", "Select"}, {"B", pause.sub ? "Back" : "Resume"}})
+	} else {
+		draw_hints(w, h, []Hint{{"A", "Select"}, {"Y", "Virtual Cursor"}, {"B", "Resume"}})
+	}
 }
 
 // ======== disc numbers ========

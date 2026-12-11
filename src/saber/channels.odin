@@ -55,6 +55,7 @@ import "core:slice"
 import "core:strings"
 import rl "vendor:raylib"
 import "vendor:raylib/rlgl"
+import "consoles"
 
 Channel :: struct {
 	name:        string,
@@ -674,7 +675,7 @@ channels_update :: proc() {
 	}
 	// the theme music fades down under a jingle and back up after it
 	{
-		target: f32 = chan.has_jingle || n3ds_jingle_playing() ? 1 : 0
+		target: f32 = chan.has_jingle || consoles.n3ds_jingle_playing() ? 1 : 0
 		if chan.duck != target || target > 0 {
 			step := rl.GetFrameTime() * 3
 			chan.duck = target > chan.duck ? min(target, chan.duck + step) : max(target, chan.duck - step)
@@ -719,6 +720,7 @@ CHANNEL_API := [?]struct {
 	{"Draw_Text", lua_ch_draw_text},
 	{"Text_Width", lua_ch_text_width},
 	{"Draw_Image", lua_ch_draw_image},
+	{"Draw_Platform_Icon", lua_ch_draw_platform_icon},
 	{"Draw_Shader", lua_ch_draw_shader},
 	{"Image_Size", lua_ch_image_size},
 	{"Draw_Wallpaper", lua_ch_draw_wallpaper},
@@ -851,6 +853,7 @@ channel_stop :: proc(keep_music := false) {
 
 // Drops everything Saber still holds that points into a Lua state that's about to close.
 lua_state_forget :: proc(L: ^lua_State) {
+	platform_icons_forget(L) // its GAMES tab icons (games_rail.odin)
 	for i := len(plugin_dialogs) - 1; i >= 0; i -= 1 {
 		if plugin_dialogs[i].L == L {
 			dialog_free(&plugin_dialogs[i])
@@ -863,6 +866,7 @@ lua_state_forget :: proc(L: ^lua_State) {
 		r.callback = LUA_NOREF
 		r.L = nil
 	}
+	ws_forget(L)
 	plugin_view_forget(L)
 }
 

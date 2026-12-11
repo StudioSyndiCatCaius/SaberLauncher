@@ -13,6 +13,7 @@ import "core:sync"
 import "core:thread"
 import mz "../minizip"
 import rl "vendor:raylib"
+import "platforms"
 
 // Plugin / app store (PLUGINS > GET PLUGINS, APPS > GET APPS): installs single plugins and apps
 // from GitHub repos.
@@ -205,6 +206,7 @@ store_on_tree :: proc(req: ^Http_Request) {
 		repo.err = strings.clone("Unexpected reply from GitHub")
 		return
 	}
+	gamedata_from_tree(repo, nodes) // the repo's Games/ folder (gamedata.odin)
 	t: struct {
 		tree: [dynamic]Entry,
 	}
@@ -629,6 +631,7 @@ draw_store :: proc(w, h, y0, bottom: f32) {
 		if mouse_over(r) && rl.IsMouseButtonPressed(.LEFT) {
 			if is_sel {
 				handle_store_click(i)
+				if i == 0 do break // Refresh emptied store.plugins: `list` is stale
 			} else {
 				sel^ = i
 				sfx_click()
@@ -739,7 +742,7 @@ url_host :: proc(url: string) -> string {
 //
 // A repo's `Apps/<Folder>/` holds:
 //   app.lua    returns { name, version, author, description, locate, download, exe, args, icon }
-//              locate   = list of places an existing install may be (app_locate_windows.odin:
+//              locate   = list of places an existing install may be (platforms app_locate:
 //                         "reg:HKCU\\...\\Value" or paths with %ENV% vars). Found -> the app is only
 //                         *linked*: the .toml points at that exe, nothing is downloaded, and Remove
 //                         only drops the card (Steam & co. are never touched). Checked before download.
@@ -878,14 +881,16 @@ public_string_list :: proc(name, key: string) -> []string {
 	return out[:]
 }
 
-// Runs app.lua in a throwaway Lua state and reads its table.
+// Runs app.lua in a throwaway Lua state and reads its table. The state is the one the app script
+// gets when it runs (app_script_load: SAVE_DIR, PLUGIN_DIR, the plugin API), so a script that works in
+// Saber also installs (top-level `local MINE = SAVE_DIR .. ...` once failed here with only SABER_DIR).
 app_spec_read :: proc(path: string) -> (spec: App_Spec, err: string) {
-	L := lua_new_state()
-	defer lua_close(L)
-	luaL_openlibs(L)
-	lua_set_global_string(L, "SABER_DIR", app.exe_dir)
-	if luaL_loadfilex(L, text_cs(path), nil) != LUA_OK || lua_pcall(L, 0, 1, 0) != LUA_OK do return {}, fmt.tprintf("app.lua: %s", lua_string(L, -1))
-	if lua_type(L, -1) != LUA_TTABLE do return {}, "app.lua must return a table"
+	L, lerr := lua_saber_state(path, filepath.dir(path), save_kind = "apps")
+	if L == nil do return {}, fmt.tprintf("app.lua: %s", lerr)
+	defer {
+		lua_state_forget(L)
+		lua_close(L)
+	}
 	field :: proc(L: ^lua_State, key: cstring) -> string {
 		defer lua_pop(L, 1)
 		if lua_getfield(L, -1, key) != LUA_TSTRING do return ""
@@ -945,7 +950,7 @@ app_store_staged :: proc(idx: int) {
 		p.name = strings.clone(spec.name)
 	}
 	if len(spec.locate) > 0 {
-		if found := app_locate(spec.locate[:], spec.exe); found != "" {
+		if found := platforms.app_locate(spec.locate[:], spec.exe); found != "" {
 			app_store_link(idx, found)
 			return
 		}
@@ -1010,7 +1015,7 @@ app_job_worker :: proc(data: rawptr) {
 	}
 	if j.payload != "" && j.installer != "" {
 		args, _ := strings.replace_all(j.installer, "{dir}", win_path(j.dest))
-		code, ran := run_and_wait(j.payload, args, filepath.dir(j.payload), 10 * 60 * 1000)
+		code, ran := platforms.run_and_wait(j.payload, args, filepath.dir(j.payload), 10 * 60 * 1000)
 		if !ran {
 			fail(j, "Couldn't run the installer")
 			return
@@ -1292,7 +1297,7 @@ app_run_uninstaller :: proc(cmd, dir, name: string) {
 	defer delete(exe)
 	defer delete(args)
 	draw_splash(fmt.tprintf("Uninstalling %s", name))
-	code, ran := run_and_wait(exe, args, dir, 2 * 60 * 1000)
+	code, ran := platforms.run_and_wait(exe, args, dir, 2 * 60 * 1000)
 	plugin_logf("apps: uninstall %s: ran=%v code=%d", name, ran, code)
 }
 

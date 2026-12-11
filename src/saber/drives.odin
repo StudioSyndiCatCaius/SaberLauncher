@@ -10,6 +10,8 @@ import "core:strings"
 import "core:sync"
 import "core:thread"
 import rl "vendor:raylib"
+import "platforms"
+import "consoles"
 
 // Drive scans run on a worker thread: spinning up a disc, listing folders, hashing ROMs
 // and decoding cover art used to freeze the UI for a moment on every insert. The worker
@@ -409,11 +411,11 @@ drives_menu_clear :: proc() {
 
 drives_menu_open :: proc() {
 	drives_menu_clear()
-	mask := current_drive_mask()
+	mask := platforms.current_drive_mask()
 	for i in 0 ..< u32(26) {
 		letter := rune('A' + i)
-		if mask & (1 << i) == 0 || is_system_drive(letter) || drive_type(letter) != DRIVE_FIXED do continue
-		append(&drives_menu.list, Drive_Entry{letter, strings.clone(volume_label(letter))})
+		if mask & (1 << i) == 0 || platforms.is_system_drive(letter) || platforms.drive_type(letter) != DRIVE_FIXED do continue
+		append(&drives_menu.list, Drive_Entry{letter, strings.clone(platforms.volume_label(letter))})
 	}
 	// keep ignored drives that are unplugged right now, so they can still be un-ignored
 	for i in 0 ..< u32(26) {
@@ -533,7 +535,7 @@ explorer_type :: proc(name: string) -> EFileType {
 	case has_ext(name, ..VIDEO_EXTS): return .File_Video
 	case has_ext(name, ".cue", ".gdi", ".iso", ".chd", ".m3u", ".ecm"): return .File_Rom
 	}
-	if _, ok := rom_platform(ext_lower(name)); ok do return .File_Rom
+	if _, ok := consoles.rom_platform(ext_lower(name)); ok do return .File_Rom
 	return .File_Other
 }
 
@@ -668,7 +670,7 @@ explorer_activate :: proc(i: int) {
 explorer_play_sound :: proc(i: int) {
 	explorer_stop_sound()
 	path := explorer_path(i)
-	crash_note("explorer: loading sound %s", path)
+	platforms.crash_note("explorer: loading sound %s", path)
 	if !music_load(&explorer.music, &explorer.has_music, path) {
 		set_status("Couldn't play %s", explorer.entries[i].name)
 		sfx_back()
@@ -681,11 +683,11 @@ explorer_play_sound :: proc(i: int) {
 
 explorer_stop_sound :: proc() {
 	if !explorer.has_music do return
-	crash_note("explorer: stopping sound preview")
+	platforms.crash_note("explorer: stopping sound preview")
 	music_unload(&explorer.music, &explorer.has_music)
-	crash_note("explorer: resuming menu music")
+	platforms.crash_note("explorer: resuming menu music")
 	theme_resume_after_game()
-	crash_note("explorer: sound preview stopped")
+	platforms.crash_note("explorer: sound preview stopped")
 }
 
 // Copies a picture into Saber's backgrounds or a sound into its music.
@@ -1130,7 +1132,7 @@ thumbs_shutdown :: proc() {
 
 thumbs_worker :: proc(data: rawptr) {
 	t := (^Thumbs)(data)
-	thumbs_com_init()
+	platforms.thumbs_com_init()
 	for {
 		sync.sema_wait(&t.sema)
 		sync.mutex_lock(&t.lock)
@@ -1161,7 +1163,7 @@ thumbs_worker :: proc(data: rawptr) {
 
 thumb_decode :: proc(path: string, video: bool) -> (rl.Image, bool) {
 	// the shell's thumbnail cache first: fast, small, and it handles every format Explorer does
-	img, ok := shell_image(path, THUMB_PX, THUMB_PX, still = !video)
+	img, ok := platforms.shell_image(path, THUMB_PX, THUMB_PX, still = !video)
 	if !ok && !video do img, ok = load_image_smooth(path, THUMB_PX)
 	if !ok do return {}, false
 	if img.width > THUMB_PX || img.height > THUMB_PX {

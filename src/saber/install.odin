@@ -9,6 +9,8 @@ import "core:strings"
 import "core:sync"
 import "core:thread"
 import rl "vendor:raylib"
+import "platforms"
+import "consoles"
 
 // Install to Library (a game card's X / right-click actions menu): copies a game off an
 // inserted disc or drive, so it plays without the media.
@@ -84,6 +86,7 @@ install_kind :: proc(g: ^Game) -> (kind: Install_Kind, ok: bool, why: string) {
 	if !g.from_drive do return
 	switch {
 	case g.saber_dir != "": return .Folder, true, ""
+	case g.rom_path != "" && os.is_dir(g.rom_path): return .Folder, true, "" // a PS Vita dump kept unzipped
 	case g.rom_path != "": return .Rom, true, ""
 	case g.disc_letter != 0 && g.platform == .DC:
 		if g.gdrom do return .Dc, false, "Pressed Dreamcast GD-ROMs can't be read by PC drives"
@@ -191,7 +194,7 @@ install_update :: proc() {
 			install.ejected = true
 			install_cancel()
 		}
-	} else if install.kind == .Device && current_drive_mask() & (1 << u32(install.letter - 'A')) == 0 && !install.ejected {
+	} else if install.kind == .Device && platforms.current_drive_mask() & (1 << u32(install.letter - 'A')) == 0 && !install.ejected {
 		install.ejected = true
 		install_cancel()
 	}
@@ -266,7 +269,7 @@ install_add :: proc(j: ^Install_Job, n: int) {
 
 // "" = enough room in `dir` (which exists) for `need` bytes.
 install_check_space :: proc(dir: string, need: i64) -> string {
-	if free, ok := disk_free_bytes(dir); ok && free < need + INSTALL_SPARE {
+	if free, ok := platforms.disk_free_bytes(dir); ok && free < need + INSTALL_SPARE {
 		return fmt.tprintf("Not enough space: needs %s, %s free", fmt_bytes(need), fmt_bytes(free))
 	}
 	return ""
@@ -288,9 +291,9 @@ install_runout :: proc(toc: ^Cd_Toc, lba: int) -> bool {
 
 // PS1 / PS2 / PSP disc -> <serial>.bin + .cue (PS1) or <serial>.iso, then the game's saber.ini.
 install_disc :: proc(j: ^Install_Job) -> string {
-	h, opened := disc_open(j.letter)
+	h, opened := platforms.disc_open(j.letter)
 	if !opened do return fmt.tprintf("Couldn't open the disc in %c:", j.letter)
-	defer disc_close(h)
+	defer platforms.disc_close(h)
 
 	// PS1 gets raw sectors behind a .cue; PS2 / PSP a plain .iso (the same split retro_play uses)
 	raw := j.platform == .PS1
@@ -300,7 +303,7 @@ install_disc :: proc(j: ^Install_Job) -> string {
 	if raw {
 		toc_ok: bool
 		if toc, toc_ok = cd_read_toc(h); !toc_ok do return "Couldn't read the disc's table of contents"
-		cooked = disc_profile(h) >= 0x10 // a PS1 game on DVD media: only 2048-byte reads exist
+		cooked = platforms.disc_profile(h) >= 0x10 // a PS1 game on DVD media: only 2048-byte reads exist
 		sectors = toc.leadout
 	} else {
 		pvd_ok: bool
@@ -345,7 +348,7 @@ install_disc :: proc(j: ^Install_Job) -> string {
 	return ""
 }
 
-install_read_raw :: proc(j: ^Install_Job, h: Disc_Handle, toc: ^Cd_Toc, cooked: bool, sectors: int, f: ^os.File) -> string {
+install_read_raw :: proc(j: ^Install_Job, h: platforms.Disc_Handle, toc: ^Cd_Toc, cooked: bool, sectors: int, f: ^os.File) -> string {
 	buf := j.buf[:CACHE_BLOCK * RAW_SECTOR]
 	for lba := 0; lba < sectors; lba += CACHE_BLOCK {
 		if install_cancelled(j) do return INSTALL_CANCELLED
@@ -364,9 +367,9 @@ install_read_raw :: proc(j: ^Install_Job, h: Disc_Handle, toc: ^Cd_Toc, cooked: 
 	return ""
 }
 
-install_read_iso :: proc(j: ^Install_Job, h: Disc_Handle, sectors: int, f: ^os.File) -> string {
-	read :: proc(h: Disc_Handle, lba: int, buf: []u8) -> bool {
-		for _ in 0 ..< 3 do if disc_read_user(h, lba, buf) do return true
+install_read_iso :: proc(j: ^Install_Job, h: platforms.Disc_Handle, sectors: int, f: ^os.File) -> string {
+	read :: proc(h: platforms.Disc_Handle, lba: int, buf: []u8) -> bool {
+		for _ in 0 ..< 3 do if platforms.disc_read_user(h, lba, buf) do return true
 		return false
 	}
 	run := len(j.buf) / ISO_SECTOR
@@ -445,9 +448,9 @@ install_write_m3u :: proc(j: ^Install_Job, dir: string) -> (name: string, multi:
 
 // Burned Dreamcast CD-R -> trackNN.bin + disc.cue in the game folder.
 install_dc :: proc(j: ^Install_Job) -> string {
-	h, opened := disc_open(j.letter)
+	h, opened := platforms.disc_open(j.letter)
 	if !opened do return fmt.tprintf("Couldn't open the disc in %c:", j.letter)
-	defer disc_close(h)
+	defer platforms.disc_close(h)
 	part := strings.concatenate({j.dest, INSTALL_PART}, context.temp_allocator)
 	os.remove_all(part)
 	if os.make_directory_all(part) != nil do return "Couldn't create the game folder"
@@ -497,23 +500,26 @@ install_folder :: proc(j: ^Install_Job) -> string {
 
 // Not copied: the drive's own system folders, other _Saber games inside this one (a game in a
 // drive's root sits next to the drive's other games), and the play history.
-install_skip :: proc(fi: os.File_Info, top, in_saber: bool) -> bool {
+// Install to Device (`device`) also leaves the cover collection (_Saber\covers) behind: the picture
+// chosen in its menu goes as the copy's box art instead.
+install_skip :: proc(fi: os.File_Info, top, in_saber: bool, device := false) -> bool {
 	if top && (fi.name == "System Volume Information" || strings.has_prefix(fi.name, "$")) do return true
+	if device && in_saber && fi.type == .Directory && eq_fold(fi.name, COVERS_DIR) do return true
 	if fi.type == .Directory && fi.name != "_Saber" && os.exists(tjoin({fi.fullpath, "_Saber", "saber.ini"})) do return true
 	if in_saber && eq_fold(fi.name, "records.ini") do return true
 	return false
 }
 
 // `largest` (optional) gets the biggest file's size.
-install_tree_size :: proc(dir: string, top: bool, in_saber := false, largest: ^i64 = nil) -> i64 {
+install_tree_size :: proc(dir: string, top: bool, in_saber := false, largest: ^i64 = nil, device := false) -> i64 {
 	fis, err := os.read_all_directory_by_path(dir, context.allocator)
 	if err != nil do return 0
 	defer os.file_info_slice_delete(fis, context.allocator)
 	total: i64
 	for fi in fis {
-		if install_skip(fi, top, in_saber) do continue
+		if install_skip(fi, top, in_saber, device) do continue
 		if fi.type == .Directory {
-			total += install_tree_size(fi.fullpath, false, top && fi.name == "_Saber", largest)
+			total += install_tree_size(fi.fullpath, false, top && fi.name == "_Saber", largest, device)
 		} else if fi.type == .Regular {
 			total += fi.size
 			if largest != nil do largest^ = max(largest^, fi.size)
@@ -528,7 +534,7 @@ install_copy_tree :: proc(j: ^Install_Job, src, dst: string, top: bool, in_saber
 	if err != nil do return fmt.tprintf("Couldn't read %s", src)
 	defer os.file_info_slice_delete(fis, context.allocator)
 	for fi in fis {
-		if install_skip(fi, top, in_saber) do continue
+		if install_skip(fi, top, in_saber, j.kind == .Device) do continue
 		out := tjoin({dst, fi.name})
 		if fi.type == .Directory {
 			if e := install_copy_tree(j, fi.fullpath, out, false, top && fi.name == "_Saber"); e != "" do return e
@@ -549,7 +555,7 @@ install_rom :: proc(j: ^Install_Job) -> string {
 	src_dir := filepath.dir(j.src)
 	names := make([dynamic]string, context.temp_allocator) // relative to src_dir
 	append(&names, filepath.base(j.src))
-	for n in disc_image_files(j.src) do if !filepath.is_abs(n) && !strings.contains(n, "..") do append(&names, n) // .cue / .gdi tracks
+	for n in consoles.disc_image_files(j.src) do if !filepath.is_abs(n) && !strings.contains(n, "..") do append(&names, n) // .cue / .gdi tracks
 	total: i64
 	for n in names {
 		if fi, e := os.stat(tjoin({src_dir, n}), context.temp_allocator); e == nil do total += fi.size
@@ -584,6 +590,7 @@ Game_Menu_Row :: enum {
 	Mods, // the game's Mods menu (mods.odin), when APP/mods has any for it
 	Plugin, // a plugin's game_actions row (Game_Menu_Item.action)
 	Delete, // Library only: removes the game's folder / ROM file (press twice)
+	Rescan, // GAMES only: rescans drives, library, movies and apps (Y opens the platform rail there)
 	Close,
 }
 
@@ -677,6 +684,7 @@ game_menu_rows :: proc(g: ^Game) -> []Game_Menu_Item {
 	if game_menu.mods_total > 0 do append(&rows, Game_Menu_Item{row = .Mods})
 	for _, i in plugin_game_actions do append(&rows, Game_Menu_Item{row = .Plugin, action = i})
 	if game_deletable(g) do append(&rows, Game_Menu_Item{row = .Delete})
+	if game_menu.screen == .Library do append(&rows, Game_Menu_Item{row = .Rescan})
 	append(&rows, Game_Menu_Item{row = .Close})
 	return rows[:]
 }
@@ -710,6 +718,7 @@ game_menu_label :: proc(g: ^Game, item: Game_Menu_Item) -> string {
 	case .Mods: return fmt.tprintf("Mods  ·  %d of %d on", game_menu.mods_on, game_menu.mods_total)
 	case .Plugin: return plugin_game_actions[item.action].name
 	case .Delete: return game_menu.del_armed ? "Press Again to Delete (can't be undone)" : "Delete from Library"
+	case .Rescan: return "Rescan Library"
 	case .Close: return "Close"
 	}
 	return ""
@@ -725,6 +734,7 @@ game_menu_icon :: proc(item: Game_Menu_Item) -> Menu_Icon {
 	case .Mods:           return .Mods
 	case .Plugin:         return .Plugin
 	case .Delete:         return .Delete
+	case .Rescan:         return .Restart
 	case .Close:          return .Close
 	}
 	return .None
@@ -830,6 +840,11 @@ game_menu_choose :: proc(g: ^Game, item: Game_Menu_Item) {
 		game_menu.open = false
 		sfx_click()
 		if msg := plugins_game_action_run(item.action); msg != "" do set_status("%s", msg)
+	case .Rescan:
+		game_menu.open = false
+		rescan_all(drives_async = true)
+		set_status("Rescanned drives, library, movies and apps")
+		sfx_click()
 	case .Delete:
 		if !confirm_twice(&game_menu.del_armed) do return
 		title := fmt.tprint(g.title)
@@ -987,12 +1002,12 @@ device_dest :: proc(g: ^Game, letter: u8) -> string {
 device_rom_files :: proc(rom: string) -> []string {
 	names := make([dynamic]string, context.temp_allocator)
 	append(&names, filepath.base(rom))
-	for n in disc_image_files(rom) do if !filepath.is_abs(n) && !strings.contains(n, "..") do append(&names, n)
+	for n in consoles.disc_image_files(rom) do if !filepath.is_abs(n) && !strings.contains(n, "..") do append(&names, n)
 	return names[:]
 }
 
 device_game_size :: proc(g: ^Game) -> i64 {
-	if g.saber_dir != "" do return install_tree_size(g.root, true)
+	if g.saber_dir != "" || os.is_dir(g.rom_path) do return install_tree_size(g.root, true, device = true)
 	total: i64
 	dir := filepath.dir(g.rom_path)
 	for n in device_rom_files(g.rom_path) {
@@ -1018,16 +1033,16 @@ device_menu_list :: proc() {
 	if device_menu.target < len(device_menu.targets) do keep = device_menu.targets[device_menu.target].letter
 	device_targets_clear()
 	device_menu.target = 0
-	mask := current_drive_mask()
+	mask := platforms.current_drive_mask()
 	device_menu.mask = mask
 	for i in 0 ..< u32(26) {
 		letter := rune('A' + i)
-		if mask & (1 << i) == 0 || !is_insertable_drive(letter) || drive_type(letter) == DRIVE_CDROM do continue
-		free, ok := disk_free_bytes(drive_root(letter))
+		if mask & (1 << i) == 0 || !is_insertable_drive(letter) || platforms.drive_type(letter) == DRIVE_CDROM do continue
+		free, ok := platforms.disk_free_bytes(platforms.drive_root(letter))
 		if !ok do continue
-		fs := volume_fs_name(u8(letter))
+		fs := platforms.volume_fs_name(u8(letter))
 		if u8(letter) == keep do device_menu.target = len(device_menu.targets)
-		append(&device_menu.targets, Device_Target{u8(letter), strings.clone(volume_label(letter)), free, eq_fold(fs, "FAT") || eq_fold(fs, "FAT32")})
+		append(&device_menu.targets, Device_Target{u8(letter), strings.clone(platforms.volume_label(letter)), free, eq_fold(fs, "FAT") || eq_fold(fs, "FAT32")})
 	}
 }
 
@@ -1053,6 +1068,14 @@ device_art_collect :: proc(g: ^Game) {
 		device_art_add(g.box_file, own || g.custom_box ? "Current cover" : "Current cover (downloaded)")
 	}
 	device_art_add(rom_side_cover(g.rom_path), "Picture beside the ROM")
+	// the game's cover collection (covers.odin, filled by the Cover Browser channel)
+	if dir := game_covers_dir(g); dir != "" {
+		fis, _ := list_dir(dir)
+		for fi in fis {
+			if fi.type != .Regular || !has_ext(fi.name, ".png", ".jpg", ".jpeg", ".bmp") do continue
+			device_art_add(fi.fullpath, filepath.stem(fi.name))
+		}
+	}
 	dirs := [2]string{g.saber_dir, g.saber_dir != "" ? g.root : ""}
 	for dir in dirs {
 		if dir == "" do continue
@@ -1126,7 +1149,7 @@ device_menu_input :: proc() {
 		device_menu.open = false // the library was rescanned without it
 		return
 	}
-	if current_drive_mask() != device_menu.mask {
+	if platforms.current_drive_mask() != device_menu.mask {
 		device_menu_list()
 		device_menu.armed = false
 	}
@@ -1177,7 +1200,7 @@ device_install :: proc(g: ^Game) {
 	switch {
 	case install.running: why = fmt.tprintf("Already installing %s  ·  one install at a time", install.title)
 	case t == nil: why = "Plug in a USB stick, SD card or drive first"
-	case !os.exists(drive_root(rune(t.letter))): why = "That device is gone"
+	case !os.exists(platforms.drive_root(rune(t.letter))): why = "That device is gone"
 	}
 	if why != "" {
 		set_status("%s", why)
@@ -1194,7 +1217,7 @@ device_install :: proc(g: ^Game) {
 	install.title = strings.clone(g.title)
 	install.serial = strings.clone(g.disc_serial)
 	install.mod_name = strings.clone(g.mod_name)
-	install.src_folder = g.saber_dir != ""
+	install.src_folder = g.saber_dir != "" || os.is_dir(g.rom_path) // a PS Vita dump folder: copied as is
 	install.src = strings.clone(install.src_folder ? g.root : g.rom_path)
 	install.strip_art = !device_menu.with_art
 	if device_menu.with_art && device_menu.art_sel < len(device_menu.art) do install.box = strings.clone(device_menu.art[device_menu.art_sel].path)
@@ -1222,7 +1245,7 @@ install_device :: proc(j: ^Install_Job) -> string {
 	src_dir := ""
 	total, largest: i64
 	if j.src_folder {
-		total = install_tree_size(j.src, true, largest = &largest)
+		total = install_tree_size(j.src, true, largest = &largest, device = true)
 	} else {
 		src_dir = filepath.dir(j.src)
 		names = device_rom_files(j.src)
@@ -1491,7 +1514,17 @@ BIOS_KNOWN := [?]Bios_Known {
 	{"syscard3.pce", .PCE, ""}, {"syscard2.pce", .PCE, ""}, {"syscard1.pce", .PCE, ""}, {"gexpress.pce", .PCE, ""},
 	// Switch: the console's keys, kept here for the Switch emulator's app script to hand over (Eden: app.lua)
 	{"prod.keys", .SWITCH, SWITCH_KEYS_DIR}, {"title.keys", .SWITCH, SWITCH_KEYS_DIR},
+	// Xbox (xemu; its app.lua points xemu at them): MCPX boot ROM, flash BIOS, HDD image. xemu uses
+	// the HDD in place, so it holds the player's saves: an existing one is never replaced.
+	{"mcpx_1.0.bin", .XBOX, XBOX_BIOS_DIR},
+	{"Complex_4627.bin", .XBOX, XBOX_BIOS_DIR}, {"Complex_4627v1.03.bin", .XBOX, XBOX_BIOS_DIR},
+	{XBOX_HDD, .XBOX, XBOX_BIOS_DIR},
+	// PS Vita (Vita3K; its app.lua installs them into Vita3K): system firmware, firmware font package
+	{"PSVUPDAT.PUP", .VITA, "vita"}, {"PSP2UPDAT.PUP", .VITA, "vita"},
 }
+
+XBOX_BIOS_DIR :: "xbox"
+XBOX_HDD :: "xbox_hdd.qcow2"
 
 // Switch firmware: the .nca files of one firmware dump (a folder of ~200), see bios_is_switch_fw.
 SWITCH_KEYS_DIR :: "switch/keys"
@@ -1713,6 +1746,8 @@ bios_menu_refresh :: proc() {
 		c.dest = strings.clone(f.dest)
 		// big files (PS3 firmware) only match by size here; copies are verified byte for byte
 		c.installed = files_same(f.src, f.dest, quick = true)
+		// the Xbox HDD holds the player's saves once xemu has used it: never replaced
+		if c.platform == .XBOX && eq_fold(c.name, XBOX_HDD) && os.exists(c.dest) do c.installed = true
 		append(&bios_menu.files, c)
 		if n := len(bios_menu.groups); n == 0 || bios_menu.groups[n - 1].platform != c.platform {
 			append(&bios_menu.groups, Bios_Group{platform = c.platform})
@@ -1869,7 +1904,7 @@ bios_install_report :: proc(platform: Retro_Platform, done, failed: int) {
 bios_job_cancel :: proc() {
 	if !bios_job_running() do return
 	sync.atomic_store(&bios_job.cancel, true)
-	for !sync.atomic_load(&bios_job.finished) do sleep_ms(5)
+	for !sync.atomic_load(&bios_job.finished) do platforms.sleep_ms(5)
 	bios_job_poll()
 }
 
@@ -1983,6 +2018,7 @@ Bios_Icon :: enum {
 	Wide_Handheld, // landscape, buttons either side of the screen
 	Dual_Screen,
 	Cartridge,
+	Monitor, // PC games (platform_style)
 }
 
 Bios_Style :: struct {
@@ -2016,6 +2052,8 @@ BIOS_STYLE := [Retro_Platform]Bios_Style {
 	.PS3   = {.Disc, {150, 150, 160, 255}, "PS3"},
 	.N3DS  = {.Dual_Screen, {222, 70, 70, 255}, "3DS"},
 	.SWITCH = {.Wide_Handheld, {230, 64, 64, 255}, "Switch"},
+	.XBOX   = {.Disc, {110, 190, 70, 255}, "Xbox"},
+	.VITA   = {.Wide_Handheld, {70, 120, 230, 255}, "Vita"},
 }
 
 // A rounded tile tinted with the console's colour, its device drawn inside.
@@ -2093,6 +2131,12 @@ draw_bios_icon :: proc(st: Bios_Style, r: rl.Rectangle) {
 			y := b.y + b.height * (0.74 + f32(k) * 0.07)
 			rl.DrawRectangleRec({b.x + b.width * 0.18, y, b.width * 0.64, max(1, s * 0.025)}, {0, 0, 0, 70})
 		}
+	case .Monitor:
+		scr := rl.Rectangle{cx - s * 0.46, cy - s * 0.38, s * 0.92, s * 0.6}
+		rl.DrawRectangleRounded(scr, 0.14, 6, col)
+		rl.DrawRectangleRounded({scr.x + s * 0.07, scr.y + s * 0.07, scr.width - s * 0.14, scr.height - s * 0.14}, 0.1, 4, ink)
+		rl.DrawRectangleRec({cx - s * 0.06, scr.y + scr.height, s * 0.12, s * 0.13}, col) // neck
+		rl.DrawRectangleRounded({cx - s * 0.24, scr.y + scr.height + s * 0.12, s * 0.48, s * 0.08}, 1, 6, col) // foot
 	}
 }
 

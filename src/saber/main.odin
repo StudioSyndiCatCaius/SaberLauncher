@@ -10,6 +10,8 @@ import "core:sync"
 import "core:thread"
 import "core:time"
 import rl "vendor:raylib"
+import "platforms"
+import "consoles"
 
 Screen :: enum {
 	Main,
@@ -33,7 +35,7 @@ App :: struct {
 	settings_path:   string,
 	settings:        Settings,
 	in_shell:        bool, // started by Winlogon in place of Explorer
-	supervised:      bool, // child of the shell supervisor (crash_windows.odin)
+	supervised:      bool, // child of the shell supervisor (shell_supervise)
 	drive_games:     [dynamic]Game,
 	library_games:   [dynamic]Game,
 	shell_apps:      [dynamic]Shell_App,
@@ -62,7 +64,6 @@ App :: struct {
 	portable_mask:   u32, // insertable drives present at the last poll
 	disc_mask:       u32, // optical drives holding a disc at the last poll
 	jump_mask:       u32, // newly inserted letters: focus their first game once scanned
-	fit_check_at:    f64,
 	media_sig:       u64,
 	settings_focus:  int,
 	dropdown_open:   bool,
@@ -93,11 +94,11 @@ STATUS_SECONDS :: 6.0
 
 main :: proc() {
 	if shell_supervise() do return // this process was the shell supervisor; the real Saber ran as its child
-	if !app.supervised && !single_instance() { // a supervised child: the supervisor holds the mutex
+	if !app.supervised && !platforms.single_instance() { // a supervised child: the supervisor holds the mutex
 		return
 	}
-	crash_init()
-	app.exe_dir = exe_directory()
+	platforms.crash_init(app.supervised)
+	app.exe_dir = platforms.exe_directory()
 	if app.exe_dir != "" do _ = os.set_working_directory(app.exe_dir)
 	app.games_dir = path_join({app.exe_dir, "games"})
 	app.roms_dir = path_join({app.exe_dir, "games_roms"})
@@ -109,14 +110,14 @@ main :: proc() {
 	app.selected_drive = 0
 	app.swipe_t = 1
 
-	app.in_shell = is_acting_as_shell()
+	app.in_shell = platforms.is_acting_as_shell()
 	if app.in_shell {
 		// at login the display stack may still be settling
 		time.sleep(800 * time.Millisecond)
 	}
 	rl.SetTraceLogLevel(.WARNING)
 	// hidden until the splash is drawn, otherwise Windows shows a blank white window while loading
-	hw_gl_prepare_driver() // before any GL context: see hwgl_windows.odin
+	platforms.hw_gl_prepare_driver() // before any GL context: see platforms/windows.odin
 	rl.SetConfigFlags({.VSYNC_HINT, .WINDOW_ALWAYS_RUN, .MSAA_4X_HINT, .WINDOW_HIDDEN})
 	rl.InitWindow(1280, 720, WINDOW_TITLE)
 	rl.SetExitKey(.KEY_NULL)
@@ -126,13 +127,13 @@ main :: proc() {
 	font_init()
 	draw_splash("Starting")
 	rl.ClearWindowState({.WINDOW_HIDDEN})
-	restore_after_child()
+	platforms.restore_after_child()
 	draw_splash("Starting")
 	rl.InitAudioDevice()
 	draw_splash("Loading theme")
 	theme_init()
-	xinput_init()
-	gamebar_guide_block(!app.settings.guide_gamebar) // the Xbox button is Saber's Home
+	platforms.xinput_init()
+	platforms.gamebar_guide_block(!app.settings.guide_gamebar) // the Xbox button is Saber's Home
 
 	draw_splash("Loading plugins")
 	plugins_init()
@@ -141,11 +142,12 @@ main :: proc() {
 	rescan_all()
 	play_disc_from_args()
 	autostart_app_on_login()
+	gamedata_sync() // Games/ from the plugin repos, at most every GAMEDATA_SYNC_HOURS
 
 	for !app.quit {
 		if rl.WindowShouldClose() && !app.in_shell do break // Alt+F4; ignored as a shell so the session never ends on a black screen
 		// global: runs in every scene
-		keep_fullscreen()
+		platforms.keep_fullscreen()
 		poll_drive_changes() // detection; scans wait for the Menu scene
 		drive_scan_update()
 		install_update()
@@ -186,8 +188,8 @@ main :: proc() {
 	theme_shutdown()
 	rl.CloseAudioDevice()
 	rl.CloseWindow()
-	gamebar_guide_block(false) // the user's Game Bar setting back
-	if app.restart do restart_self()
+	platforms.gamebar_guide_block(false) // the user's Game Bar setting back
+	if app.restart do platforms.restart_self(app.supervised)
 }
 
 // `Saber.exe --play-disc F` boots the console disc in F: right away;
@@ -232,10 +234,73 @@ play_disc_from_args :: proc() {
 	}
 }
 
-exe_directory :: proc() -> string {
-	full := exe_full_path()
-	if full == "" do return "."
-	return strings.clone(filepath.dir(full)) // dir() is a view into a temp string
+// ---------------------------------------------------------------------------
+// Shell supervisor: crash safety for the account shell, where a dead Saber leaves a black screen
+// with nothing behind it. When Saber starts as the shell, that first process stays tiny (no
+// window, no raylib) and runs the real Saber as a child with SUPERVISED_ARG. A child that dies
+// abnormally is started again; three quick deaths in a row start the desktop instead.
+// Exit code 0 = quit (the supervisor ends too), SUPERVISED_RESTART = "Restart Saber".
+
+QUICK_CRASH_SEC :: 30
+QUICK_CRASH_LIMIT :: 3
+
+has_arg :: proc(name: string) -> bool {
+	for a in os.args[1:] do if a == name do return true
+	return false
+}
+
+// Runs the supervisor when Saber was started as the account shell. Returns true when
+// this process was the supervisor (main should return), false to carry on as Saber.
+shell_supervise :: proc() -> bool {
+	if has_arg(platforms.SUPERVISED_ARG) {
+		app.supervised = true
+		return false
+	}
+	if !platforms.is_acting_as_shell() do return false
+	if !platforms.single_instance() do return true
+
+	// heap copies: the loop frees the temp allocator after every run
+	exe := strings.clone(platforms.exe_full_path())
+	dir := platforms.exe_directory()
+	settings := settings_load(path_join({dir, "Saber.ini"}))
+	if settings.shell_startup do platforms.run_startup_programs(exe)
+
+	// pass the first start's arguments on (e.g. --play-disc), never after a crash
+	extra := strings.builder_make()
+	for a in os.args[1:] do fmt.sbprintf(&extra, " %s", platforms.quote_arg(a))
+	first_args := strings.to_string(extra)
+
+	quick_crashes := 0
+	first := true
+	for {
+		cmd := fmt.tprintf("\"%s\" %s%s", exe, platforms.SUPERVISED_ARG, first ? first_args : "")
+		first = false
+		started := time.tick_now()
+		pi, ok := platforms.spawn_process(exe, cmd, dir)
+		if !ok {
+			platforms.crash_log_line("Supervisor: couldn't start Saber (error %d); starting Explorer", platforms.last_error())
+			platforms.open_desktop()
+			return true
+		}
+		code := platforms.proc_wait(platforms.proc_handle(pi))
+		platforms.proc_release(pi)
+		free_all(context.temp_allocator)
+
+		if code == 0 || platforms.shutting_down() do return true
+		if code == platforms.SUPERVISED_RESTART {
+			quick_crashes = 0
+			continue
+		}
+		lived := time.duration_seconds(time.tick_since(started))
+		quick_crashes = lived < QUICK_CRASH_SEC ? quick_crashes + 1 : 1
+		platforms.crash_log_line("Supervisor: Saber ended with code 0x%08X after %.0f s", code, lived)
+		if quick_crashes >= QUICK_CRASH_LIMIT {
+			platforms.crash_log_line("Supervisor: Saber keeps crashing; starting Explorer instead")
+			platforms.open_desktop()
+			return true
+		}
+		platforms.sleep_ms(500)
+	}
 }
 
 set_status :: proc(format: string, args: ..any) {
@@ -246,7 +311,7 @@ set_status :: proc(format: string, args: ..any) {
 DRIVE_SETTLE_SEC :: 0.6
 
 poll_drive_changes :: proc() {
-	mask := current_drive_mask()
+	mask := platforms.current_drive_mask()
 	now := rl.GetTime()
 	if mask != app.drive_mask {
 		portable := portable_drive_mask(mask)
@@ -312,7 +377,7 @@ rescan_all :: proc(drives_async := false) {
 	scan_movies(&app.movies, app.movies_dir)
 	channels_scan()
 	for s in Screen.Main ..= Screen.Apps do clamp_selection(s)
-	app.drive_mask = current_drive_mask()
+	app.drive_mask = platforms.current_drive_mask()
 	app.portable_mask = portable_drive_mask(app.drive_mask)
 	app.disc_mask = disc_presence_mask()
 	app.media_sig = optical_media_signature()
@@ -443,6 +508,9 @@ handle_app_input :: proc() {
 		else do app.plugin_focus = 0
 		sfx_back()
 	case input.cancel && app.screen == .Apps && app.apps_page == 1: apps_toggle_page()
+	case input.cancel && app.screen == .Library && lib_rail.focus:
+		lib_rail.focus = false // back to the grid
+		sfx_back()
 	case input.cancel:
 		if app.screen != home_tab() {
 			sfx_back()
@@ -459,6 +527,8 @@ handle_app_input :: proc() {
 		plugins_toggle_page()
 	} else if input.extra && app.screen == .Apps {
 		apps_toggle_page()
+	} else if input.extra && app.screen == .Library && len(app.library_games) > 0 {
+		lib_rail_toggle() // Y = platform filter rail; Rescan lives in the actions menu
 	} else if input.extra {
 		rescan_all(drives_async = true)
 		set_status("Rescanned drives, library, movies and apps")
@@ -485,7 +555,8 @@ handle_app_input :: proc() {
 				game_menu_open(.Main, app.selected_drive)
 			}
 		}
-	case .Library, .Movies, .Apps:
+	case .Library: handle_library_input()
+	case .Movies, .Apps:
 		if app.screen == .Apps && app.apps_page == 1 {
 			handle_app_store_input()
 			break
@@ -494,8 +565,6 @@ handle_app_input :: proc() {
 		nav_grid(sel, grid_count(app.screen), grid_layout(app.screen).cols)
 		if input.confirm {
 			activate_item(app.screen, sel^)
-		} else if input.action && app.screen == .Library {
-			game_menu_open(.Library, sel^)
 		} else if input.action && app.screen == .Apps && len(app.shell_apps) > 0 {
 			app_menu_open(sel^)
 		}
@@ -620,20 +689,20 @@ run_power_action :: proc(action: Power_Action) {
 		sfx_back()
 	case .Quit: app.quit = true
 	case .Quit_To_Desktop:
-		open_desktop()
+		platforms.open_desktop()
 		app.quit = true
 	case .Log_Out:
-		if !system_logoff() {
+		if !platforms.system_logoff() {
 			set_status("Could not log off")
 			app.power_open = false
 		}
 	case .Restart:
-		if !system_restart() {
+		if !platforms.system_restart() {
 			set_status("Could not restart")
 			app.power_open = false
 		}
 	case .Shut_Down:
-		if !system_shutdown() {
+		if !platforms.system_shutdown() {
 			set_status("Could not shut down")
 			app.power_open = false
 		}
@@ -706,9 +775,11 @@ play_game :: proc(g: ^Game) {
 		sfx_back()
 		return
 	}
-	n3ds_unload() // its jingle must not play over the game
+	consoles.n3ds_unload() // its jingle must not play over the game
 	if ok, err := game_launch(g); !ok {
-		set_status("%s", err)
+		// an external emulator's failure is often its own message the player never saw: an alert
+		if platform_external(g.platform) do alert(fmt.tprintf("%s didn't start", g.title), err)
+		else do set_status("%s", err)
 	} else {
 		set_status("Played %s  ·  %s total", g.title, format_playtime(g.playtime_seconds))
 	}
@@ -741,7 +812,7 @@ scene_switch :: proc(next: Scene) {
 	switch scene {
 	case .Menu:
 		if theme.has_music do rl.PauseMusicStream(theme.music)
-		n3ds_unload()
+		consoles.n3ds_unload()
 	case .Channel:
 	}
 	scene = next
@@ -765,7 +836,7 @@ scene_update :: proc() {
 	case .Menu:
 		theme_update()
 		autochange_update()
-		n3ds_update()
+		consoles.n3ds_update(n3ds_focused(), app.settings.volume)
 	case .Channel:
 	}
 }
@@ -820,6 +891,7 @@ draw_menu_scene :: proc(w, h: f32) {
 	draw_plugin_view(w, h)
 	draw_plugin_dialog(w, h)
 	emu_menu_draw(w, h)
+	draw_vcursor_hint(w)
 	glass.source = .Wall
 	draw_scene_fade(w, h)
 	rl.EndDrawing()
@@ -853,6 +925,7 @@ draw_channel_scene :: proc(w, h: f32) {
 	draw_plugin_view(w, h)
 	draw_plugin_dialog(w, h)
 	draw_channel_menu(w, h)
+	draw_vcursor_hint(w)
 	glass.source = .Wall
 	draw_scene_fade(w, h)
 	rl.EndDrawing()
@@ -1172,7 +1245,7 @@ splash_draw :: proc(w, h, alpha: f32) {
 // `-y --wait --restart` (it waits for us to exit, swaps the exes and relaunches
 // Saber) and quits.
 
-// updater_path, run_hidden_wait and start_updater are in update_<os>.odin.
+// updater_path, run_hidden_wait and start_updater are in platforms.
 
 Update_State :: enum i32 {
 	Idle,
@@ -1203,8 +1276,8 @@ update_check_start :: proc() {
 		set_status("Online Mode is off")
 		return
 	}
-	if !os.exists(updater_path()) {
-		set_status("%s not found", filepath.base(updater_path()))
+	if !os.exists(platforms.updater_path()) {
+		set_status("%s not found", filepath.base(platforms.updater_path()))
 		sync.atomic_store(cast(^i32)&update_state, i32(Update_State.Failed))
 		return
 	}
@@ -1215,7 +1288,7 @@ update_check_start :: proc() {
 
 @(private = "file")
 update_check_worker :: proc() {
-	code, ok := run_hidden_wait(updater_path(), "--check")
+	code, ok := platforms.run_hidden_wait(platforms.updater_path(), "--check")
 	result := Update_State.Failed
 	if ok && code == 0 do result = .Up_To_Date
 	if ok && code == 10 do result = .Available
@@ -1232,8 +1305,8 @@ update_poll :: proc() {
 	case .Up_To_Date: set_status("Saber is up to date")
 	case .Failed: set_status("Update check failed (offline?)")
 	case .Available:
-		if !start_updater("-y --wait --restart") {
-			set_status("Could not start %s", filepath.base(updater_path()))
+		if !platforms.start_updater("-y --wait --restart") {
+			set_status("Could not start %s", filepath.base(platforms.updater_path()))
 			sync.atomic_store(cast(^i32)&update_state, i32(Update_State.Failed))
 			return
 		}

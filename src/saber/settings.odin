@@ -6,14 +6,10 @@ import "core:os"
 import "core:path/filepath"
 import "core:strconv"
 import "core:strings"
-import win "core:sys/windows"
 import rl "vendor:raylib"
+import "platforms"
 
-Launch_Mode :: enum {
-	Standalone,
-	Autorun, // HKCU Run key: starts with Windows, Explorer still runs
-	Shell,   // replaces Explorer for this account
-}
+Launch_Mode :: platforms.Launch_Mode
 
 LAUNCH_MODE_NAMES := [Launch_Mode]string {
 	.Standalone = "Standalone",
@@ -70,6 +66,7 @@ Settings :: struct {
 	banner_backdrop: int, // Home: vignette behind a live 3DS banner, 0 (off) .. BANNER_BACKDROP_MAX
 	home_per_row: int, // Home: games per row before wrapping into a grid (0 = unlimited: one carousel row)
 	hidden_tabs: bit_set[Screen], // header tabs turned off in Settings > Visible Tabs (never .Settings)
+	platform_banner: Platform_Banner, // GAMES cards: where the platform strip sits (games_rail.odin)
 	bkg_auto:    Auto_State, // wallpaper autochange (autochange.odin)
 	bgm_auto:    Auto_State, // music autochange
 }
@@ -108,6 +105,9 @@ settings_load :: proc(path: string) -> Settings {
 				for key, sc in SCREEN_KEYS do if sc != .Settings && eq_fold(strings.trim_space(part), key) do s.hidden_tabs += {sc}
 			}
 		}
+		if v, found := ini_get(text, "platform_banner"); found {
+			for key, b in PLATFORM_BANNER_KEYS do if eq_fold(v, key) do s.platform_banner = b
+		}
 		if v, found := ini_get(text, "bkg_auto"); found do s.bkg_auto.mode = auto_parse(v)
 		ini_str(text, "bkg_auto_period", &s.bkg_auto.period)
 		ini_str(text, "bkg_auto_seen", &s.bkg_auto.seen)
@@ -122,13 +122,13 @@ settings_load :: proc(path: string) -> Settings {
 		}
 	}
 	// The system (registry / autostart entry) is the source of truth; the ini value is informational.
-	s.launch_mode = detect_launch_mode()
+	s.launch_mode = platforms.detect_launch_mode()
 	return s
 }
 
 settings_save :: proc(path: string, s: Settings) {
 	text := fmt.tprintf(
-		"[saber]\nlaunch_mode=%s\nui_theme=%s\nui_shaders=%s\nbkg=%s\nbgm=%s\nfont=%s\nvolume=%.2f\nbkg_opacity=%.2f\nonline=%d\nplugins_off=%s\nplugin_dirs=%s\nignore_drives=%s\nsave_states=%s\nshell_startup=%d\nguide_gamebar=%d\nautostart_app=%s\nhome_per_row=%d\nbanner_backdrop=%d\nhidden_tabs=%s\nbkg_auto=%s\nbkg_auto_period=%s\nbkg_auto_seen=%s\nbgm_auto=%s\nbgm_auto_period=%s\nbgm_auto_seen=%s\n",
+		"[saber]\nlaunch_mode=%s\nui_theme=%s\nui_shaders=%s\nbkg=%s\nbgm=%s\nfont=%s\nvolume=%.2f\nbkg_opacity=%.2f\nonline=%d\nplugins_off=%s\nplugin_dirs=%s\nignore_drives=%s\nsave_states=%s\nshell_startup=%d\nguide_gamebar=%d\nautostart_app=%s\nhome_per_row=%d\nbanner_backdrop=%d\nhidden_tabs=%s\nplatform_banner=%s\nbkg_auto=%s\nbkg_auto_period=%s\nbkg_auto_seen=%s\nbgm_auto=%s\nbgm_auto_period=%s\nbgm_auto_seen=%s\n",
 		LAUNCH_MODE_KEYS[s.launch_mode],
 		s.ui_theme,
 		s.ui_shaders,
@@ -148,6 +148,7 @@ settings_save :: proc(path: string, s: Settings) {
 		s.home_per_row,
 		s.banner_backdrop,
 		hidden_tabs_string(s.hidden_tabs),
+		PLATFORM_BANNER_KEYS[s.platform_banner],
 		AUTO_CHANGE_KEYS[s.bkg_auto.mode], s.bkg_auto.period, s.bkg_auto.seen,
 		AUTO_CHANGE_KEYS[s.bgm_auto.mode], s.bgm_auto.period, s.bgm_auto.seen,
 	)
@@ -158,15 +159,7 @@ save_settings :: proc() {
 	settings_save(app.settings_path, app.settings)
 }
 
-paths_equal :: proc(a, b: string) -> bool {
-	if a == "" || b == "" do return false
-	norm :: proc(p: string) -> string {
-		c, _ := filepath.clean(strings.trim(strings.trim_space(p), `"`), context.temp_allocator)
-		c, _ = strings.replace_all(c, "/", "\\", context.temp_allocator)
-		return c
-	}
-	return eq_fold(norm(a), norm(b))
-}
+paths_equal :: platforms.paths_equal
 
 SCREEN_KEYS := [Screen]string {
 	.Main     = "home",
@@ -406,12 +399,6 @@ bkg_picker_draw :: proc(w, h: f32) {
 
 // ======== autochange ========
 
-foreign import kernel32 "system:Kernel32.lib"
-@(default_calling_convention = "system")
-foreign kernel32 {
-	GetLocalTime :: proc(st: ^win.SYSTEMTIME) ---
-}
-
 // Wallpaper / music autochange: when the local day / week (Sunday) / month (the 1st) rolls over,
 // a random file is picked, never repeating until every file was shown once (shuffle bag).
 // Saber.ini: bkg_auto= / bgm_auto= (never|day|week|month), *_auto_period= (last period key),
@@ -453,17 +440,14 @@ auto_parse :: proc(v: string) -> Auto_Change {
 
 // Key of the current local period ("" for Never); a change of key = time to switch.
 auto_period_key :: proc(mode: Auto_Change) -> string {
-	st: win.SYSTEMTIME
-	GetLocalTime(&st)
-	y, m, d := int(st.year), int(st.month), int(st.day)
+	y, m, d, weekday := platforms.local_date()
 	switch mode {
 	case .Never: return ""
 	case .Day:   return fmt.tprintf("%04d-%02d-%02d", y, m, d)
 	case .Month: return fmt.tprintf("%04d-%02d", y, m)
 	case .Week:
-		// step back to Sunday (wDayOfWeek 0 = Sunday)
-		back := int(st.day_of_week)
-		for _ in 0 ..< back {
+		// step back to Sunday (weekday 0)
+		for _ in 0 ..< weekday {
 			d -= 1
 			if d == 0 {
 				m -= 1
@@ -559,6 +543,7 @@ Settings_Row :: enum {
 	Xbox_Button,
 	Ignored_Drives,
 	Visible_Tabs,
+	Platform_Banner,
 	Emulation,
 	Save_States,
 	Launch_Mode,
@@ -590,10 +575,14 @@ settings_change :: proc(row: Settings_Row, step: int) {
 		auto_set_mode(st, Auto_Change(cycle(int(st.mode), fwd, len(Auto_Change))))
 		sfx_click()
 	case .Font:        cycle_font(fwd)
+	case .Platform_Banner:
+		app.settings.platform_banner = Platform_Banner(cycle(int(app.settings.platform_banner), fwd, len(Platform_Banner)))
+		save_settings()
+		sfx_click()
 	case .Online_Mode: set_online_mode(!app.settings.online_mode)
 	case .Xbox_Button:
 		app.settings.guide_gamebar = !app.settings.guide_gamebar
-		gamebar_guide_block(!app.settings.guide_gamebar)
+		platforms.gamebar_guide_block(!app.settings.guide_gamebar)
 		save_settings()
 		sfx_click()
 	case .Volume:
@@ -617,7 +606,7 @@ settings_change :: proc(row: Settings_Row, step: int) {
 			update_check_start()
 			sfx_click()
 		case .Desktop:
-			open_desktop()
+			platforms.open_desktop()
 			set_status("Started Explorer")
 			sfx_click()
 		}
@@ -672,7 +661,7 @@ dropdown_item :: proc(i: int) -> (name, help: string, current: bool) {
 		return SAVE_MODE_NAMES[m], SAVE_MODE_SHORT[m], m == app.settings.save_mode
 	}
 	m := Launch_Mode(i)
-	return LAUNCH_MODE_NAMES[m], LAUNCH_MODE_HELP[m], m == app.settings.launch_mode
+	return LAUNCH_MODE_NAMES[m], platforms.LAUNCH_MODE_HELP[m], m == app.settings.launch_mode
 }
 
 dropdown_choose :: proc(i: int) {
@@ -706,7 +695,7 @@ choose_launch_mode :: proc(mode: Launch_Mode) {
 		sfx_back()
 		return
 	}
-	ok, err := apply_launch_mode(mode)
+	ok, err := platforms.apply_launch_mode(mode)
 	if !ok {
 		set_status("%s", err)
 		sfx_back()
@@ -745,6 +734,7 @@ SETTINGS_HELP := [Settings_Row]string {
 	.Online_Mode = "Lets plugins use the internet (e.g. cover downloads). Turning it off stops all online activity at once.",
 	.Ignored_Drives = "Hard drives (besides the system drive) that are never scanned for games.",
 	.Visible_Tabs = "Choose which tabs show in the header. Settings is always visible.",
+	.Platform_Banner = "The platform strip across the top or bottom of GAMES cards, with the console's logo when a plugin provides one (EasyGameCovers).",
 	.Emulation   = "Video, audio, controls and emulator cores for console games.",
 	.Save_States = "",
 	.Launch_Mode = "",
@@ -824,6 +814,7 @@ draw_settings :: proc(w, h: f32) {
 			d = draw_stepper(val, app.settings.bgm != "" ? filepath.stem(app.settings.bgm) : "None", index_of_name(theme.bgm_files[:], app.settings.bgm), len(theme.bgm_files), focused)
 		case .Font: d = draw_stepper(val, ui_font_name, max(index_of_font(app.settings.font), 0), len(font_choices), focused)
 		case .Online_Mode: d = draw_stepper(val, app.settings.online_mode ? "On" : "Off", app.settings.online_mode ? 1 : 0, 2, focused)
+		case .Platform_Banner: d = draw_stepper(val, PLATFORM_BANNER_NAMES[app.settings.platform_banner], int(app.settings.platform_banner), len(Platform_Banner), focused)
 		case .Xbox_Button: d = draw_stepper(val, app.settings.guide_gamebar ? "Game Bar" : "Saber", app.settings.guide_gamebar ? 1 : 0, 2, focused)
 		case .Volume:
 			if draw_slider(val, &app.settings.volume, focused, 1) {
@@ -849,7 +840,7 @@ draw_settings :: proc(w, h: f32) {
 	}
 
 	help := SETTINGS_HELP[Settings_Row(app.settings_focus)]
-	if Settings_Row(app.settings_focus) == .Launch_Mode do help = LAUNCH_MODE_HELP[app.settings.launch_mode]
+	if Settings_Row(app.settings_focus) == .Launch_Mode do help = platforms.LAUNCH_MODE_HELP[app.settings.launch_mode]
 	if Settings_Row(app.settings_focus) == .Save_States do help = SAVE_MODE_HELP[app.settings.save_mode]
 	if !app.dropdown_open && !drives_menu.open && !tabs_menu.open && !bkg_picker.open do draw_t(help, x + 4, y + f32(SETTINGS_ROWS) * step + 8, 16, COL_MUTED)
 	pop_clip()

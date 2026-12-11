@@ -8,6 +8,7 @@ import "core:slice"
 import "core:strings"
 import rl "vendor:raylib"
 import "vendor:raylib/rlgl"
+import "platforms"
 
 Theme :: struct {
 	bkg_dir:     string,
@@ -134,7 +135,7 @@ load_image_smooth :: proc(path: string, max_px: i32 = 1024) -> (rl.Image, bool) 
 		if img.data != nil do return img, true
 	}
 	// this raylib build has no JPG/WebP decoder; let the OS decode it
-	return shell_image(path, max_px, max_px, still = true)
+	return platforms.shell_image(path, max_px, max_px, still = true)
 }
 
 texture_from_image :: proc(img: rl.Image) -> (rl.Texture2D, bool) {

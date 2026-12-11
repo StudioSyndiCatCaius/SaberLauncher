@@ -7,12 +7,15 @@ import "core:fmt"
 import "core:hash"
 import "core:mem"
 import "core:os"
+import "core:path/filepath"
 import "core:slice"
 import "core:strings"
 import "core:sync"
 import "core:thread"
 import "core:time"
 import rl "vendor:raylib"
+import "consoles"
+import "platforms"
 
 // Built-in libretro frontend (ported from SimpRetro): runs a core inside Saber's own
 // window, so console games play without leaving the launcher. Video is software-rendered
@@ -25,31 +28,8 @@ import rl "vendor:raylib"
 //   APP/libretro/options.ini         optional core option overrides (key=value)
 //   APP/libretro/retro.log           core log of the last session
 
-Retro_Platform :: enum {
-	None,
-	PS1,
-	PS2,
-	PSP,
-	DC, // burned self-boot CD-Rs (retro_dreamcast.odin)
-	// cartridge systems: one ROM file on a drive (roms.odin)
-	GB,
-	GBC,
-	GBA,
-	NES,
-	SNES,
-	N64,
-	MD,
-	SMS,
-	GG,
-	NDS,
-	PCE,
-	A2600,
-	GC,  // GameCube / Wii: image files only (.iso/.gcm/.ciso/.rvz/.wbfs...), no drive reading
-	WII,
-	PS3, // decrypted disc images (.iso), played by RPCS3
-	N3DS, // decrypted ROMs (.3ds/.cci/.cxi/.cia), n3ds.odin
-	SWITCH, // .nsp/.xci/.nro: no libretro core, played by an external emulator (EXT_EMU_DEFAULT, Eden)
-}
+// The consoles Saber plays (consoles.odin).
+Retro_Platform :: consoles.Platform
 
 RETRO_PLATFORM_NAME := [Retro_Platform]string {
 	.None  = "",
@@ -74,6 +54,8 @@ RETRO_PLATFORM_NAME := [Retro_Platform]string {
 	.PS3   = "PlayStation 3",
 	.N3DS  = "Nintendo 3DS",
 	.SWITCH = "Nintendo Switch",
+	.XBOX  = "Xbox",
+	.VITA  = "PlayStation Vita",
 }
 RETRO_PLATFORM_DIR := [Retro_Platform]string {
 	.None  = "",
@@ -98,6 +80,8 @@ RETRO_PLATFORM_DIR := [Retro_Platform]string {
 	.PS3   = "ps3",
 	.N3DS  = "3ds",
 	.SWITCH = "switch",
+	.XBOX  = "xbox",
+	.VITA  = "psvita",
 }
 
 // First core found wins. An empty list = an external emulator platform (platform_external).
@@ -124,6 +108,8 @@ RETRO_CORES := [Retro_Platform][]string {
 	.PS3   = {"rpcs3_libretro.dll"},
 	.N3DS  = {"azahar_libretro.dll", "citra_libretro.dll"},
 	.SWITCH = {},
+	.XBOX  = {},
+	.VITA  = {},
 }
 
 // Saber only presents software frames, so make cores pick their software renderer.
@@ -142,6 +128,39 @@ RETRO_OPTION_DEFAULTS := [?][2]string {
 // Same setting, different value text between cores. Either spelling counts.
 RETRO_OPTION_ALIASES := [?][2]string {
 	{"large_screen", "Large Screen, Small Screen"},
+}
+
+// Wii: what Dolphin plugs into every port (dolphin_wiimote_default_device). The core's own
+// default is a bare upright Wii Remote, with the left stick as tilt, which most games can't
+// be played with from a pad. Picked by game ID (first 3 characters: same game in any region,
+// and Riivolution packs like CTGP keep the base game's ID); options.ini or the emulation menu
+// still win. Every other Wii game gets a Nunchuk, which nearly all of them accept.
+WII_PAD_DEFAULT :: "nunchuk"
+WII_PAD_BY_GAME := [?][2]string {
+	{"RMC", "classic"},  // Mario Kart Wii (and CTGP, other track packs)
+	{"RSB", "classic"},  // Super Smash Bros. Brawl
+	{"RMH", "classic"},  // Monster Hunter Tri
+	{"SX4", "classic"},  // Xenoblade Chronicles
+	{"SLS", "classic"},  // The Last Story
+	{"RFE", "classic"},  // Fire Emblem: Radiant Dawn
+	{"SNC", "classic"},  // Sonic Colors
+	{"SVM", "classic"},  // Super Mario All-Stars
+	{"SMN", "sideways"}, // New Super Mario Bros. Wii
+	{"SF8", "sideways"}, // Donkey Kong Country Returns
+	{"SUK", "sideways"}, // Kirby's Return to Dream Land
+	{"R8P", "sideways"}, // Super Paper Mario
+	{"R3O", "sideways"}, // Metroid: Other M
+	{"SOU", "motionplus_nunchuk"}, // Zelda: Skyward Sword
+}
+
+wii_pad_device :: proc(g: ^Game) -> string {
+	if g.platform != .WII do return ""
+	id := g.disc_serial
+	if len(id) >= 3 {
+		prefix := ascii_upper(id[:3], context.temp_allocator)
+		for e in WII_PAD_BY_GAME do if prefix == e[0] do return e[1]
+	}
+	return WII_PAD_DEFAULT
 }
 
 Retro_Option :: struct {
@@ -195,6 +214,7 @@ Retro :: struct {
 	single_samples:  [dynamic]i16,
 	controller_ports: int,
 	controller_dev:  u32,
+	wii_pad:         string, // dolphin_wiimote_default_device for this game (wii_pad_device)
 
 	system_dir_c:    cstring,
 	saves_dir_c:     cstring,
@@ -312,7 +332,7 @@ retro_audio_push :: proc(data: [^]i16, frames: int) {
 disc_game :: proc(letter: rune, label: string) -> (Game, bool) {
 	if g, ok := psp_disc_game(letter, label); ok do return g, true
 	label := label
-	data, err := os.read_entire_file(drive_path(letter, "SYSTEM.CNF"), context.temp_allocator)
+	data, err := os.read_entire_file(platforms.drive_path(letter, "SYSTEM.CNF"), context.temp_allocator)
 	if err != nil {
 		// burned discs whose mounted UDF side hides the game; its volume label is bogus too
 		ok: bool
@@ -320,18 +340,7 @@ disc_game :: proc(letter: rune, label: string) -> (Game, bool) {
 		if !ok do return dc_disc_game(letter, label)
 		label = ""
 	}
-	serial := ""
-	platform := Retro_Platform.None
-	it := string(data)
-	for line in strings.split_lines_iterator(&it) {
-		k, _, v := strings.partition(line, "=")
-		k = strings.trim_space(k)
-		if k == "BOOT2" {
-			serial, platform = serial_from_boot(v), .PS2
-		} else if k == "BOOT" && platform == .None {
-			serial, platform = serial_from_boot(v), .PS1
-		}
-	}
+	platform, serial := consoles.system_cnf_id(string(data))
 	if serial == "" do return {}, false
 
 	g := new_disc_game(letter, label, platform, serial)
@@ -341,7 +350,7 @@ disc_game :: proc(letter: rune, label: string) -> (Game, bool) {
 
 new_disc_game :: proc(letter: rune, label: string, platform: Retro_Platform, serial: string, title := "") -> Game {
 	g: Game
-	g.root = strings.clone(drive_root(letter))
+	g.root = strings.clone(platforms.drive_root(letter))
 	g.drive_label = strings.clone(label)
 	g.from_drive = true
 	g.platform = platform
@@ -364,41 +373,20 @@ new_disc_game :: proc(letter: rune, label: string, platform: Retro_Platform, ser
 // PSP: UMD_DATA.BIN starts with "ULUS-10540|..."; PSP_GAME/PARAM.SFO has the title,
 // PSP_GAME/ICON0.PNG is the disc's own icon (shown until a plugin supplies a cover).
 psp_disc_game :: proc(letter: rune, label: string) -> (Game, bool) {
-	umd, err := os.read_entire_file(drive_path(letter, "UMD_DATA.BIN"), context.temp_allocator)
+	umd, err := os.read_entire_file(platforms.drive_path(letter, "UMD_DATA.BIN"), context.temp_allocator)
 	if err != nil do return {}, false
 	serial, _, _ := strings.partition(string(umd), "|")
 	serial = ascii_upper(strings.trim_space(serial), context.temp_allocator)
 	if len(serial) < 9 do return {}, false
 	title := ""
-	if sfo, e := os.read_entire_file(drive_path(letter, "PSP_GAME", "PARAM.SFO"), context.temp_allocator); e == nil {
-		title = sfo_string(sfo, "TITLE")
+	if sfo, e := os.read_entire_file(platforms.drive_path(letter, "PSP_GAME", "PARAM.SFO"), context.temp_allocator); e == nil {
+		title = consoles.sfo_string(sfo, "TITLE")
 	}
 	g := new_disc_game(letter, label, .PSP, serial, title)
-	icon := drive_path(letter, "PSP_GAME", "ICON0.PNG")
+	icon := platforms.drive_path(letter, "PSP_GAME", "ICON0.PNG")
 	if os.exists(icon) do game_set_box(&g, icon)
 	plugins_apply(&g)
 	return g, true
-}
-
-// A string entry of a PSP PARAM.SFO.
-sfo_string :: proc(d: []byte, key: string) -> string {
-	le :: proc(b: []byte, n: int) -> int {
-		v := 0
-		for i in 0 ..< n do v |= int(b[i]) << uint(8 * i)
-		return v
-	}
-	if len(d) < 20 || string(d[:4]) != "\x00PSF" do return ""
-	keys, data, n := le(d[8:], 4), le(d[12:], 4), le(d[16:], 4)
-	for i in 0 ..< n {
-		e := 20 + i * 16
-		if e + 16 > len(d) do break
-		ko, ln, off := keys + le(d[e:], 2), le(d[e + 4:], 4), data + le(d[e + 12:], 4)
-		if ko >= len(d) || off + ln > len(d) do break
-		end := strings.index_byte(string(d[ko:]), 0)
-		if end < 0 || string(d[ko:][:end]) != key do continue
-		return strings.trim_right(string(d[off:][:ln]), "\x00")
-	}
-	return ""
 }
 
 // Replaces characters Windows doesn't allow in file names.
@@ -406,16 +394,6 @@ safe_file_name :: proc(s: string) -> string {
 	b := transmute([]byte)strings.clone(strings.trim_space(s), context.temp_allocator)
 	for &c in b do if strings.index_byte(`<>:"/\|?*`, c) >= 0 || c < 32 do c = '_'
 	return string(b)
-}
-
-// "cdrom:\SLUS_008.92;1" -> "SLUS-00892"
-serial_from_boot :: proc(v: string) -> string {
-	s := v
-	if i := strings.last_index_any(s, "\\:"); i >= 0 do s = s[i + 1:]
-	if i := strings.index_byte(s, ';'); i >= 0 do s = s[:i]
-	s, _ = strings.replace_all(strings.trim_space(s), "_", "-", context.temp_allocator)
-	s, _ = strings.replace_all(s, ".", "", context.temp_allocator)
-	return ascii_upper(s, context.temp_allocator)
 }
 
 // Optical drives are polled on a background thread: while a freshly inserted disc spins
@@ -442,12 +420,12 @@ media_watch_start :: proc() {
 media_watch_loop :: proc() {
 	for {
 		sig: u64
-		mask := current_drive_mask()
+		mask := platforms.current_drive_mask()
 		for i in 0 ..< 26 {
 			slot: u64
 			if mask & (u32(1) << u32(i)) != 0 {
-				if drive_type(rune('A' + i)) == DRIVE_CDROM {
-					if serial, ok := volume_serial(u8('A' + i)); ok {
+				if platforms.drive_type(rune('A' + i)) == DRIVE_CDROM {
+					if serial, ok := platforms.volume_serial(u8('A' + i)); ok {
 						slot = 1 << 32 | u64(serial)
 						sig = sig * 31 + u64(serial) + u64(i + 1)
 					}
@@ -458,7 +436,7 @@ media_watch_loop :: proc() {
 		sync.atomic_store(&media.sig, sig)
 		sync.atomic_store(&media.ready, true)
 		free_all(context.temp_allocator)
-		sleep_ms(MEDIA_POLL_MS)
+		platforms.sleep_ms(MEDIA_POLL_MS)
 	}
 }
 
@@ -509,7 +487,7 @@ retro_play :: proc(g: ^Game) -> (ok: bool, err: string) {
 	}
 	core_path, has_core := find_retro_core(g.platform)
 	if !has_core {
-		return false, fmt.tprintf("No %s core: put %s in APP\\libretro\\cores", RETRO_PLATFORM_NAME[g.platform], core_file_name(RETRO_CORES[g.platform][0]))
+		return false, fmt.tprintf("No %s core: put %s in APP\\libretro\\cores", RETRO_PLATFORM_NAME[g.platform], platforms.core_file_name(RETRO_CORES[g.platform][0]))
 	}
 	is_rom := g.rom_path != ""
 	// PS1 gets raw sectors behind a generated .cue; PSP and PS2 (DVD and CD alike) a plain .iso
@@ -522,6 +500,8 @@ retro_play :: proc(g: ^Game) -> (ok: bool, err: string) {
 			ps3_ok: bool
 			ps3_err: string
 			if cue, ps3_ok, ps3_err = ps3_prepare(g); !ps3_ok do return false, ps3_err
+		} else if boot := wii_mods_boot(g); boot != "" {
+			cue = strings.clone(boot) // Wii mods on: Dolphin boots a game mod descriptor (mods_wii.odin)
 		} else {
 			cue = strings.clone(g.rom_path)
 		}
@@ -543,7 +523,7 @@ retro_play :: proc(g: ^Game) -> (ok: bool, err: string) {
 	emu_filter_tex = 0
 	retro.disc_letter = g.platform == .DC ? 0 : g.disc_letter // no live disc swaps for a copied disc
 	retro.disc_iso = retro_iso
-	if !is_rom && g.platform != .DC do retro.disc_serial, retro.disc_present = volume_serial(g.disc_letter)
+	if !is_rom && g.platform != .DC do retro.disc_serial, retro.disc_present = platforms.volume_serial(g.disc_letter)
 	plat := RETRO_PLATFORM_DIR[g.platform]
 	saves := retro_dir("saves", plat)
 	os.make_directory(retro_dir())
@@ -570,19 +550,26 @@ retro_play :: proc(g: ^Game) -> (ok: bool, err: string) {
 	retro.state_base = path_join({saves, save_key})
 	retro.save_mode = app.settings.save_mode
 	retro_log_open()
+	retro.wii_pad = wii_pad_device(g)
+	// the game's preconfig.lua (gamedata.odin): its core options go into the overrides below
+	gamedata_begin(g, "retroarch", filepath.base(core_path), "")
+	defer gamedata_end()
 	retro_load_overrides()
+	// Dolphin texture packs among the game's mods (mods_wii.odin): linked in, custom textures on
+	if dolphin_texture_mods(g) do retro_set_override("dolphin_load_custom_textures", "enabled")
 	defer retro_free()
 
-	net_sockets_init()
-	crash_note("retro: loading core %s", core_path)
+	platforms.net_sockets_init()
+	platforms.crash_note("retro: loading core %s", core_path)
 	if _, loaded := dynlib.initialize_symbols(&retro.core, core_path, "retro_", "__handle"); !loaded {
 		cd_close()
 		return false, fmt.tprintf("Couldn't load %s", core_path)
 	}
 	defer {
-		crash_note("retro: unloading core %s", core_path)
+		platforms.crash_note("retro: unloading core %s", core_path)
 		dynlib.unload_library(retro.core.__handle)
-		crash_note("retro: back in the menu after %s", core_path)
+		platforms.timer_resolution_restore() // some cores (Dolphin) release Saber's 1 ms timer on the way out
+		platforms.crash_note("retro: back in the menu after %s", core_path)
 	}
 
 	// RetroArch's order: environment, init, then the other callbacks. Some cores (Mesen)
@@ -618,7 +605,7 @@ retro_play :: proc(g: ^Game) -> (ok: bool, err: string) {
 		if g.platform == .PS3 do return false, "RPCS3 couldn't load this game (needs PS3UPDAT.PUP in APP\\libretro\\system\\rpcs3\\firmware)"
 		if is_rom {
 			// cartridge ROMs only: disc images legitimately start with zeros (ISO system area)
-			if _, cart_rom := rom_platform(ext_lower(g.rom_path)); cart_rom && rom_is_blank(g.rom_path) {
+			if _, cart_rom := consoles.rom_platform(ext_lower(g.rom_path)); cart_rom && rom_is_blank(g.rom_path) {
 				return false, "This ROM file is blank (all zeros): the copy is damaged, burn / copy it again"
 			}
 			return false, "The emulator couldn't load this game (bad ROM, or missing BIOS in APP\\libretro\\system?)"
@@ -644,30 +631,30 @@ retro_play :: proc(g: ^Game) -> (ok: bool, err: string) {
 	rl.SetTargetFPS(0) // paced by audio + vsync instead
 	guide_reset()
 	started := rl.GetTime()
-	crash_note("retro: running %s", g.title)
+	platforms.crash_note("retro: running %s", g.title)
 	retro_run_loop(g)
 	g.playtime_seconds += int(rl.GetTime() - started)
 	g.suspend_checked = 0
 	mods_stop() // while the core is still loaded (on_stop may read memory)
 
-	crash_note("retro: quit, saving memory card")
+	platforms.crash_note("retro: quit, saving memory card")
 	retro_sram_save()
-	crash_note("retro: quit, closing audio stream")
+	platforms.crash_note("retro: quit, closing audio stream")
 	retro_audio_close()
 	retro_hw_begin()
-	crash_note("retro: quit, core context_destroy")
+	platforms.crash_note("retro: quit, core context_destroy")
 	if rhw.ready && rhw.cb.context_destroy != nil do rhw.cb.context_destroy()
 	rhw.cb.context_destroy = nil
-	crash_note("retro: quit, core unload_game")
+	platforms.crash_note("retro: quit, core unload_game")
 	retro.core.unload_game()
-	crash_note("retro: quit, core deinit")
+	platforms.crash_note("retro: quit, core deinit")
 	retro.core.deinit()
 	retro_hw_end()
-	crash_note("retro: quit, destroying GL context")
+	platforms.crash_note("retro: quit, destroying GL context")
 	retro_hw_stop()
 	cd_close()
 	rl.SetTargetFPS(TARGET_FPS)
-	crash_note("retro: quit, resuming menu music")
+	platforms.crash_note("retro: quit, resuming menu music")
 	theme_resume_after_game()
 	eat_input()
 	return true, ""
@@ -734,7 +721,7 @@ retro_run_loop :: proc(g: ^Game) {
 	resume_checked := false
 	for !retro.quit {
 		if rl.WindowShouldClose() && !app.in_shell do break
-		keep_fullscreen()
+		platforms.keep_fullscreen()
 
 		if retro_pause_pressed() {
 			rl.PauseAudioStream(raudio.stream)
@@ -888,7 +875,7 @@ retro_pace :: proc(next_frame: ^time.Tick) {
 		// Audio-driven: wait until the device has drained down to the target latency.
 		target := u64(raudio.rate * emu_audio_target_sec())
 		start := time.tick_now()
-		for retro_audio_buffered() > target && time.tick_since(start) < 100 * time.Millisecond do sleep_ms(1)
+		for retro_audio_buffered() > target && time.tick_since(start) < 100 * time.Millisecond do platforms.sleep_ms(1)
 		next_frame^ = time.tick_now()
 		return
 	}
@@ -900,7 +887,7 @@ retro_pace :: proc(next_frame: ^time.Tick) {
 		next_frame^ = time.tick_now()
 		return
 	}
-	for time.tick_diff(time.tick_now(), next_frame^) > 2 * time.Millisecond do sleep_ms(1)
+	for time.tick_diff(time.tick_now(), next_frame^) > 2 * time.Millisecond do platforms.sleep_ms(1)
 }
 
 // ---------------------------------------------------------------------------
@@ -1218,8 +1205,14 @@ retro_pause_menu :: proc(g: ^Game) {
 	if retro.save_mode == .Quick do thumb, has_thumb = load_texture_smooth(retro_slot_path(0, "png"), THUMB_W)
 	defer if has_thumb do rl.UnloadTexture(thumb)
 	first := true
+	clicked_row := -1 // a click while drawing: acted on next frame (input_poll clears input)
 	for {
 		if !retro_overlay_input(first) do return
+		if clicked_row >= 0 {
+			app.pause_sel = clicked_row
+			input.confirm = true
+			clicked_row = -1
+		}
 		nav_list(&app.pause_sel, len(items))
 		if !first && retro_overlay_back() {
 			sfx_back()
@@ -1294,7 +1287,7 @@ retro_pause_menu :: proc(g: ^Game) {
 		dim_screen(w, h, 150 * app.pause_t)
 		if clicked := draw_modal_menu(g.title, sub, labels, app.pause_sel, app.pause_t, w, h, true, icons = icons); clicked >= 0 {
 			app.pause_sel = clicked
-			input.confirm = true
+			clicked_row = clicked
 		}
 		if has_thumb && app.pause_t > 0.5 {
 			// right of draw_modal_menu's panel (460 wide)
@@ -1521,10 +1514,12 @@ trigger_axis :: proc(v: f32) -> i16 {
 retro_update_input :: proc() {
 	retro.joy, retro.analog, retro.trigger = {}, {}, {}
 
-	// Connected pads fill ports in order, whatever index raylib gave them.
+	// Connected pads fill ports in order, whatever index raylib gave them. With the virtual cursor
+	// on (vcursor.odin) the pad is the mouse: the game gets no pad input.
+	vcursor_update()
 	port := 0
 	for p in 0 ..< i32(MAX_PADS) {
-		if !rl.IsGamepadAvailable(p) do continue
+		if vcursor.on || !rl.IsGamepadAvailable(p) do continue
 		lt := trigger_axis(rl.GetGamepadAxisMovement(p, .LEFT_TRIGGER))
 		rt := trigger_axis(rl.GetGamepadAxisMovement(p, .RIGHT_TRIGGER))
 		combo_guard_step(p)
@@ -1821,15 +1816,18 @@ retro_clear_overrides :: proc() {
 	clear(&retro.overrides)
 }
 
-// Defaults, then options.ini, then whatever was chosen in the emulation menu.
+// Defaults, then options.ini, then whatever was chosen in the emulation menu, then the running game's
+// own (its preconfig.lua, gamedata.odin).
 retro_load_overrides :: proc() {
 	emu_init()
 	for d in RETRO_OPTION_DEFAULTS do retro_set_override(d[0], d[1])
+	if retro.wii_pad != "" do retro_set_override("dolphin_wiimote_default_device", retro.wii_pad)
 	if data, err := os.read_entire_file(retro_dir("options.ini"), context.temp_allocator); err == nil {
 		it := string(data)
 		for k, v in ini_next(&it) do if k != "" do retro_set_override(k, v)
 	}
 	for k, v in emu.core_opts do retro_set_override(k, v)
+	for k, v in gamedata.core_opts do retro_set_override(k, v)
 }
 
 retro_option_matches :: proc(have, want: string) -> bool {
@@ -2001,7 +1999,7 @@ retro_environment :: proc "c" (cmd: c.uint, data: rawptr) -> bool {
 retro_log_open :: proc() {
 	f, err := os.open(retro_dir("retro.log"), {.Write, .Create, .Trunc})
 	if err == nil do retro.log_file = f
-	if nt_snprintf == nil do nt_snprintf = load_snprintf()
+	if nt_snprintf == nil do nt_snprintf = platforms.load_snprintf()
 }
 
 retro_log_line :: proc(format: string, args: ..any) {
@@ -2013,7 +2011,7 @@ retro_log_line :: proc(format: string, args: ..any) {
 
 // The C runtime's snprintf, loaded at runtime by load_snprintf (on Windows ntdll's: linking
 // a CRT printf clashes with static raylib's CRT).
-Snprintf_Proc :: #type proc "c" (buf: [^]u8, n: c.size_t, format: cstring, #c_vararg args: ..any) -> c.int
+Snprintf_Proc :: platforms.Snprintf_Proc
 nt_snprintf: Snprintf_Proc
 
 // The real signature is variadic (level, fmt, ...). On Win64 variadic args travel like
@@ -2389,7 +2387,7 @@ Vfs_Interface_Info :: struct {
 // OpenGL context sharing objects with raylib's, so neither side tramples the other's
 // cached GL state; it draws into an FBO whose colour texture raylib then presents.
 // The core's context is current only while it runs (context_reset / retro_run / destroy).
-// The contexts themselves (WGL / GLX) are in hwgl_<os>.odin.
+// The contexts themselves (WGL / GLX) are in platforms (hw_gl_*).
 
 // The few GL entry points used here, loaded from the core's context (the whole
 // vendor:OpenGL loader cost ~40 KB of exe for these).
@@ -2419,7 +2417,7 @@ hw_gl_load :: proc() -> bool {
 	#assert(len(names) * size_of(rawptr) == size_of(Hw_Gl_Api))
 	slots := ([^]rawptr)(&gl)
 	for n, i in names {
-		slots[i] = hw_gl_proc_address(&rhw.ctx, n)
+		slots[i] = platforms.hw_gl_proc_address(&rhw.ctx, n)
 		if slots[i] == nil do return false
 	}
 	return true
@@ -2429,7 +2427,7 @@ Retro_Hw :: struct {
 	enabled:  bool,
 	cb:       HW_Render_Callback,
 	ready:    bool,
-	ctx:      Hw_Gl,    // raylib's context and the core's
+	ctx:      platforms.Hw_Gl,    // raylib's context and the core's
 	fbo:      u32,      // lives in the core's context (FBOs aren't shared)
 	rb:       u32,
 	tex:      u32,      // shared colour texture
@@ -2459,20 +2457,20 @@ retro_hw_get_framebuffer :: proc "c" () -> uintptr {
 }
 
 retro_hw_get_proc_address :: proc "c" (sym: cstring) -> rawptr {
-	return hw_gl_proc_address(&rhw.ctx, sym)
+	return platforms.hw_gl_proc_address(&rhw.ctx, sym)
 }
 
 // After load_game: creates the core's context + framebuffer and calls context_reset.
 retro_hw_start :: proc(max_w, max_h: i32) -> bool {
 	if !rhw.enabled do return true
-	if !hw_gl_bind_main(&rhw.ctx) do return false
+	if !platforms.hw_gl_bind_main(&rhw.ctx) do return false
 
 	core := rhw.cb.context_type == .OPENGL_CORE
 	versions := [?][2]i32{{4, 6}, {4, 5}, {4, 4}, {4, 3}, {4, 2}, {4, 1}, {4, 0}, {3, 3}, {3, 2}}
 	created := false
 	for v in versions {
 		if core && (v[0] < i32(rhw.cb.version_major) || (v[0] == i32(rhw.cb.version_major) && v[1] < i32(rhw.cb.version_minor))) do continue
-		if hw_gl_create(&rhw.ctx, v[0], v[1], core) {
+		if platforms.hw_gl_create(&rhw.ctx, v[0], v[1], core) {
 			retro_log_line("[hw] core GL context %d.%d %s", v[0], v[1], core ? "core" : "compat")
 			created = true
 			break
@@ -2481,15 +2479,15 @@ retro_hw_start :: proc(max_w, max_h: i32) -> bool {
 	if !created do return false
 
 	// GL entry points of the core's context (the same driver serves raylib's)
-	hw_gl_use_core(&rhw.ctx)
+	platforms.hw_gl_use_core(&rhw.ctx)
 	if !hw_gl_load() {
-		hw_gl_use_main(&rhw.ctx)
+		platforms.hw_gl_use_main(&rhw.ctx)
 		return false
 	}
 	rhw.ready = true
 	retro_hw_resize(max_w, max_h)
 	if rhw.cb.context_reset != nil do rhw.cb.context_reset()
-	hw_gl_use_main(&rhw.ctx)
+	platforms.hw_gl_use_main(&rhw.ctx)
 	return true
 }
 
@@ -2529,7 +2527,7 @@ retro_hw_resize :: proc(max_w, max_h: i32) {
 retro_hw_begin :: proc() {
 	if !rhw.ready do return
 	rhw.depth += 1
-	if rhw.depth == 1 do hw_gl_use_core(&rhw.ctx)
+	if rhw.depth == 1 do platforms.hw_gl_use_core(&rhw.ctx)
 }
 
 retro_hw_end :: proc() {
@@ -2537,7 +2535,7 @@ retro_hw_end :: proc() {
 	rhw.depth -= 1
 	if rhw.depth > 0 do return
 	gl.Flush() // the shared texture must be complete before raylib samples it
-	hw_gl_use_main(&rhw.ctx)
+	platforms.hw_gl_use_main(&rhw.ctx)
 }
 
 // The frame as a raylib texture + the source rect (flipped: GL rows start at the bottom).
@@ -2552,13 +2550,13 @@ retro_hw_texture :: proc() -> (tex: rl.Texture2D, src: rl.Rectangle, ok: bool) {
 
 retro_hw_stop :: proc() {
 	if rhw.ready {
-		hw_gl_use_core(&rhw.ctx)
+		platforms.hw_gl_use_core(&rhw.ctx)
 		if rhw.cb.context_destroy != nil do rhw.cb.context_destroy()
 		gl.DeleteFramebuffers(1, &rhw.fbo)
 		gl.DeleteRenderbuffers(1, &rhw.rb)
 		gl.DeleteTextures(1, &rhw.tex)
-		hw_gl_use_main(&rhw.ctx)
+		platforms.hw_gl_use_main(&rhw.ctx)
 	}
-	hw_gl_destroy(&rhw.ctx)
+	platforms.hw_gl_destroy(&rhw.ctx)
 	rhw = {}
 }

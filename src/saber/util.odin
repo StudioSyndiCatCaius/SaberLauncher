@@ -6,68 +6,27 @@ import "core:path/filepath"
 import "core:strings"
 import "core:sync"
 import "core:thread"
+import "platforms"
 
 // Shared helpers: strings, paths, ini text, file copies.
 
 // ---------------------------------------------------------------------------
-// Case-insensitive compares are ASCII-only on purpose: everything compared here is a file
-// name, extension, serial or ini key, and core's Unicode tables cost exe size.
+// File-name / path helpers: defined in platforms (every package shares them).
 
-lower_byte :: #force_inline proc(c: u8) -> u8 { return c >= 'A' && c <= 'Z' ? c | 0x20 : c }
-upper_byte :: #force_inline proc(c: u8) -> u8 { return c >= 'a' && c <= 'z' ? c &~ 0x20 : c }
-
-eq_fold :: proc(a, b: string) -> bool {
-	if len(a) != len(b) do return false
-	for i in 0 ..< len(a) do if lower_byte(a[i]) != lower_byte(b[i]) do return false
-	return true
-}
-
-ascii_lower :: proc(s: string, allocator := context.allocator) -> string {
-	b := transmute([]u8)strings.clone(s, allocator)
-	for &c in b do c = lower_byte(c)
-	return string(b)
-}
-
-ascii_upper :: proc(s: string, allocator := context.allocator) -> string {
-	b := transmute([]u8)strings.clone(s, allocator)
-	for &c in b do c = upper_byte(c)
-	return string(b)
-}
-
-// Lower-case extension of a file name or path (".png"), temp-allocated.
-ext_lower :: proc(name: string) -> string {
-	return ascii_lower(filepath.ext(name), context.temp_allocator)
-}
-
-has_ext :: proc(name: string, exts: ..string) -> bool {
-	e := filepath.ext(name)
-	for x in exts do if eq_fold(e, x) do return true
-	return false
-}
+lower_byte :: platforms.lower_byte
+upper_byte :: platforms.upper_byte
+eq_fold :: platforms.eq_fold
+ascii_lower :: platforms.ascii_lower
+ascii_upper :: platforms.ascii_upper
+ext_lower :: platforms.ext_lower
+has_ext :: platforms.has_ext
+path_join :: platforms.path_join
+tjoin :: platforms.tjoin
+list_dir :: platforms.list_dir
 
 // Steps v through n values with wrap-around.
 cycle :: proc(v, delta, n: int) -> int {
 	return n <= 0 ? 0 : ((v + delta) % n + n) % n
-}
-
-// ---------------------------------------------------------------------------
-// Paths
-
-path_join :: proc(parts: []string) -> string {
-	p, _ := filepath.join(parts)
-	return p
-}
-
-// Temp-allocated path join (workers join a lot of paths).
-tjoin :: proc(parts: []string) -> string {
-	p, _ := filepath.join(parts, context.temp_allocator)
-	return p
-}
-
-// A folder's entries, temp-allocated (nothing to free); ok = false when it can't be read.
-list_dir :: proc(dir: string) -> ([]os.File_Info, bool) {
-	fis, err := os.read_all_directory_by_path(dir, context.temp_allocator)
-	return fis, err == nil
 }
 
 // "650 MB", "4.3 GB"

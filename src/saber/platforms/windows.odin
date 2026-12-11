@@ -1,5 +1,7 @@
-package saber
+#+build windows
+package platforms
 
+import "base:runtime"
 import "core:c"
 import "core:fmt"
 import "core:os"
@@ -11,109 +13,9 @@ import win "core:sys/windows"
 import "core:time"
 import rl "vendor:raylib"
 
-// Platform contract. Each target provides these from its *_<os>.odin files;
-// Odin has no prototypes, so a missing one shows up as an undefined symbol.
-// Keep signatures identical across platforms.
-//
-// Types:
-//   Disc_Handle, Proc_Info, Proc_Handle, Window_Handle
-//
-// platform_<os>.odin
-//   quote_arg(s: string) -> string
-//   exe_command(exe_path, args: string) -> string
-//   bat_command(bat_path: string) -> string
-//   open_steam_big_picture()
-//   sleep_ms(ms: u32)
-//   single_instance() -> bool
-//   load_snprintf() -> Snprintf_Proc
-//   core_file_name(name: string) -> string
-//   SYSTEM_CORE_DIRS :: []string
-//   updater_path() -> string
-//   run_hidden_wait(exe, args: string) -> (code: u32, ok: bool)
-//   start_updater(args: string) -> bool
-//   restart_self() -> bool
-//   net_sockets_init()
-//
-// disc_<os>.odin
-//   disc_open(letter: u8) -> (Disc_Handle, bool)
-//   disc_close(h: Disc_Handle)
-//   disc_last_error() -> int
-//   disc_read_toc_raw(h: Disc_Handle, raw: []u8) -> bool
-//   disc_read_full_toc_raw(h: Disc_Handle, raw: []u8) -> (got: int, ok: bool)
-//   disc_read_user(h: Disc_Handle, lba: int, buf: []u8) -> bool
-//   disc_read_raw(h: Disc_Handle, lba, n: int, mode: u32, dst: []u8) -> bool
-//   disc_profile(h: Disc_Handle) -> u16
-//
-// drives_<os>.odin
-//   current_drive_mask() -> u32
-//   is_system_drive(letter: rune) -> bool
-//   drive_type(letter: rune) -> u32
-//   drive_root(letter: rune) -> string
-//   drive_path(letter: rune, parts: ..string) -> string
-//   volume_label(letter: rune) -> string
-//   volume_serial(letter: u8) -> (serial: u32, present: bool)
-//
-// hwgl_<os>.odin
-//   Hw_Gl :: struct
-//   hw_gl_proc_address "contextless" (g: ^Hw_Gl, sym: cstring) -> rawptr
-//   hw_gl_bind_main(g: ^Hw_Gl) -> bool
-//   hw_gl_create(g: ^Hw_Gl, major, minor: i32, core: bool) -> bool
-//   hw_gl_use_core(g: ^Hw_Gl)
-//   hw_gl_use_main(g: ^Hw_Gl)
-//   hw_gl_destroy(g: ^Hw_Gl)
-//
-// movies_<os>.odin
-//   extract_thumb_shell(video_path, dest_png: string) -> bool
-//   find_ffmpeg_exe() -> (string, bool)
-//   run_hidden_process(exe, cmd: string, timeout_ms: u32) -> bool
-//   movie_player() -> (exe, args_prefix, name: string, ok: bool)
-//
-// online_<os>.odin
-//   http_fetch(r: ^Http_Request, body: ^[dynamic]u8) -> bool
-//
-// session_<os>.odin
-//   proc_handle(pi: Proc_Info) -> Proc_Handle
-//   proc_pid(pi: Proc_Info) -> u32
-//   proc_release(pi: Proc_Info)
-//   proc_alive(h: Proc_Handle) -> bool
-//   spawn_hidden(exe, cmd, work_dir: string) -> (Proc_Info, bool)
-//   proc_exit_code(h: Proc_Handle) -> (code: u32, done: bool)
-//   Proc_Row :: struct
-//   snapshot_processes(rows: []Proc_Row, match_name: string) -> int
-//   session_close(s: ^Session)
-//   session_kill(s: ^Session)
-//   session_freeze(s: ^Session, freeze: bool)
-//   xinput_init()
-//   xinput_guide_down() -> bool
-//   capture_screen() -> (rl.Texture2D, bool)
-//
-// settings_<os>.odin
-//   exe_full_path() -> string
-//   detect_launch_mode() -> Launch_Mode
-//   is_acting_as_shell() -> bool
-//   apply_launch_mode(mode: Launch_Mode) -> (ok: bool, err: string)
-//   system_logoff() -> bool
-//   system_restart() -> bool
-//   system_shutdown() -> bool
-//   gamebar_guide_block(block: bool)
-//   open_desktop()
-//
-// window_<os>.odin
-//   foreground_window() -> Window_Handle
-//   window_pid(hwnd: Window_Handle) -> u32
-//   allow_foreground()
-//   hide_for_child()
-//   show_window_on_top(topmost: bool)
-//   restore_after_child()
-//   keep_fullscreen()
-//   send_keys(seq: string) -> bool
-//   dir_link(link, target: string) -> bool
-//   dir_link_target(path: string) -> (target: string, ok: bool)
-//   dir_unlink(path: string) -> bool
+// Windows implementation of the platform contract (see platforms.odin).
 
-// ======== platform_windows ========
-
-// Small Windows-only helpers; platform_linux.odin has the same procs.
+// ======== process / shell helpers ========
 
 // One quoted command-line argument.
 quote_arg :: proc(s: string) -> string {
@@ -138,6 +40,25 @@ sleep_ms :: proc(ms: u32) {
 	win.Sleep(ms)
 }
 
+// Puts Saber's 1 ms timer resolution back after a libretro core ran in the process. raylib asks
+// for it once at start (timeBeginPeriod) and paces the menu with Sleep; some cores release it
+// when they shut down (Dolphin calls timeEndPeriod more than timeBeginPeriod, PCSX2 / melonDS
+// set it through ntdll themselves). Without it Sleep rounds up to the 15.6 ms tick: the menu
+// drops from 60 to ~37 fps and the next game's audio pacing stutters. The request is per
+// process and a plain on / off, so asking again is harmless.
+timer_resolution_restore :: proc() {
+	Set_Timer_Resolution :: proc "system" (desired: u32, set: win.BOOLEAN, current: ^u32) -> i32
+	@(static) set_res: Set_Timer_Resolution
+	if set_res == nil {
+		nt := win.GetModuleHandleW(win.L("ntdll.dll"))
+		if nt == nil do return
+		set_res = auto_cast win.GetProcAddress(nt, "NtSetTimerResolution")
+		if set_res == nil do return
+	}
+	current: u32
+	set_res(10_000, true, &current) // 100 ns units: 1 ms
+}
+
 // Starts Winsock once per process. RetroArch does it for every core and some cores (RPCS3)
 // open sockets without ever calling WSAStartup themselves (the game then dies on 10093).
 net_sockets_init :: proc() {
@@ -155,14 +76,15 @@ single_instance :: proc() -> bool {
 
 instance_mutex: win.HANDLE
 
-// Starts a fresh Saber; call last, after everything is shut down.
-restart_self :: proc() -> bool {
-	if app.supervised do win.ExitProcess(SUPERVISED_RESTART) // the supervisor starts the new copy
+// Starts a fresh Saber; call last, after everything is shut down. A supervised Saber exits with
+// SUPERVISED_RESTART instead: the supervisor starts the new copy.
+restart_self :: proc(supervised: bool) -> bool {
+	if supervised do win.ExitProcess(SUPERVISED_RESTART)
 	if instance_mutex != nil { // last handle closed = mutex gone, so the new copy passes single_instance
 		win.CloseHandle(instance_mutex)
 		instance_mutex = nil
 	}
-	r := win.ShellExecuteW(nil, win.L("open"), win.utf8_to_wstring(exe_full_path()), nil, win.utf8_to_wstring(app.exe_dir), win.SW_SHOWNORMAL)
+	r := win.ShellExecuteW(nil, win.L("open"), win.utf8_to_wstring(exe_full_path()), nil, win.utf8_to_wstring(exe_directory()), win.SW_SHOWNORMAL)
 	return uintptr(rawptr(r)) > 32
 }
 
@@ -181,14 +103,14 @@ core_file_name :: proc(name: string) -> string {
 SYSTEM_CORE_DIRS :: []string{}
 
 updater_path :: proc() -> string {
-	return path_join({app.exe_dir, "SaberUpdater.exe"})
+	return path_join({exe_directory(), "SaberUpdater.exe"})
 }
 
 run_hidden_wait :: proc(exe, args: string) -> (code: u32, ok: bool) {
 	cmd := win.utf8_to_wstring(strings.concatenate({"\"", exe, "\" ", args}, context.temp_allocator))
 	si := win.STARTUPINFOW{cb = size_of(win.STARTUPINFOW)}
 	pi: win.PROCESS_INFORMATION
-	if !win.CreateProcessW(nil, cmd, nil, nil, false, win.CREATE_NO_WINDOW, nil, win.utf8_to_wstring(app.exe_dir), &si, &pi) do return 0, false
+	if !win.CreateProcessW(nil, cmd, nil, nil, false, win.CREATE_NO_WINDOW, nil, win.utf8_to_wstring(exe_directory()), &si, &pi) do return 0, false
 	defer win.CloseHandle(pi.hProcess)
 	defer win.CloseHandle(pi.hThread)
 	win.WaitForSingleObject(pi.hProcess, win.INFINITE)
@@ -199,8 +121,19 @@ run_hidden_wait :: proc(exe, args: string) -> (code: u32, ok: bool) {
 
 // Starts the updater without waiting for it.
 start_updater :: proc(args: string) -> bool {
-	r := win.ShellExecuteW(nil, win.L("open"), win.utf8_to_wstring(updater_path()), win.utf8_to_wstring(args), win.utf8_to_wstring(app.exe_dir), win.SW_SHOWNORMAL)
+	r := win.ShellExecuteW(nil, win.L("open"), win.utf8_to_wstring(updater_path()), win.utf8_to_wstring(args), win.utf8_to_wstring(exe_directory()), win.SW_SHOWNORMAL)
 	return uintptr(rawptr(r)) > 32
+}
+
+// Same file path (case-insensitive, either slash, surrounding quotes / spaces ignored).
+paths_equal :: proc(a, b: string) -> bool {
+	if a == "" || b == "" do return false
+	norm :: proc(p: string) -> string {
+		c, _ := filepath.clean(strings.trim(strings.trim_space(p), `"`), context.temp_allocator)
+		c, _ = strings.replace_all(c, "/", "\\", context.temp_allocator)
+		return c
+	}
+	return eq_fold(norm(a), norm(b))
 }
 
 // A web page in the default browser.
@@ -208,9 +141,9 @@ open_url :: proc(url: string) {
 	win.ShellExecuteW(nil, win.L("open"), win.utf8_to_wstring(url), nil, nil, win.SW_SHOWNORMAL)
 }
 
-// ======== app_locate_windows ========
+// ======== app_locate ========
 
-// Finds an app that's already installed on this PC (app.lua `locate`, see app_store.odin).
+// Finds an app that's already installed on this PC (app.lua `locate`, see stores.odin).
 // Each candidate is either
 //   "reg:HKCU\Software\Valve\Steam\SteamExe"      registry value (last part = value name; HKLM also
 //                                                  tries the 32-bit view), or
@@ -296,24 +229,14 @@ run_and_wait :: proc(exe, args, dir: string, timeout_ms: u32) -> (code: u32, ran
 	return code, true
 }
 
-// ======== crash_windows ========
+// ======== crash log ========
 
-// Crash safety for the account shell, where a dead Saber leaves a black screen with
-// nothing behind it.
-//
-// - Supervisor: when Saber starts as the shell, that first process stays tiny (no window,
-//   no raylib) and runs the real Saber as a child with --supervised. A child that dies
-//   abnormally is started again; three quick deaths in a row start Explorer instead.
-//   Exit code 0 = quit (the supervisor ends too), SUPERVISED_RESTART = "Restart Saber".
-// - Crash log (APP/crash.log): an unhandled exception writes its code, faulting module +
-//   offset and the last crash_note() step; Odin panics / bounds errors print their
-//   source location to stderr, which is pointed at the same file.
+// Crash log (APP/crash.log): an unhandled exception writes its code, faulting module + offset
+// and the last crash_note() step; Odin panics / bounds errors print their source location to
+// stderr, which is pointed at the same file. The shell supervisor (main.odin shell_supervise)
+// restarts a Saber that died this way.
 
-SUPERVISED_ARG :: "--supervised"
-SUPERVISED_RESTART :: 75
 CRASH_LOG :: "crash.log"
-QUICK_CRASH_SEC :: 30
-QUICK_CRASH_LIMIT :: 3
 SM_SHUTTINGDOWN :: 0x2000
 
 foreign import kernel32_crash "system:Kernel32.lib"
@@ -379,14 +302,14 @@ crash_open_log :: proc() -> win.HANDLE {
 }
 
 // Call first thing in the Saber process that draws (supervised or not).
-crash_init :: proc() {
+crash_init :: proc(supervised: bool) {
 	crash_log_handle = crash_open_log()
 	if crash_log_handle != nil {
 		// a GUI exe has no stderr: Odin's panic / bounds-check messages land in the log
 		SetStdHandle(STD_ERROR_HANDLE, crash_log_handle)
 	}
 	win.SetUnhandledExceptionFilter(crash_filter)
-	if app.supervised {
+	if supervised {
 		// no "Saber has stopped working" box: nobody may be there to close it, and the
 		// dead process would linger until someone did, so the supervisor couldn't restart it
 		SetErrorMode(SetErrorMode(0) | SEM_NOGPFAULTERRORBOX)
@@ -475,75 +398,14 @@ crash_filter :: proc "system" (info: ^win.EXCEPTION_POINTERS) -> win.LONG {
 	return win.EXCEPTION_CONTINUE_SEARCH // let Windows end the process; the supervisor restarts it
 }
 
-has_arg :: proc(name: string) -> bool {
-	for a in os.args[1:] do if a == name do return true
-	return false
-}
-
+// Windows is logging off / shutting down (a Saber that ends now didn't crash).
 shutting_down :: proc() -> bool {
 	return GetSystemMetrics != nil && GetSystemMetrics(SM_SHUTTINGDOWN) != 0
 }
 
-// Runs the supervisor when Saber was started as the account shell. Returns true when
-// this process was the supervisor (main should return), false to carry on as Saber.
-shell_supervise :: proc() -> bool {
-	if has_arg(SUPERVISED_ARG) {
-		app.supervised = true
-		return false
-	}
-	if !is_acting_as_shell() do return false
-	if !single_instance() do return true
+// ======== disc ========
 
-	// heap copies: the loop frees the temp allocator after every run
-	exe := strings.clone(exe_full_path())
-	dir := exe_directory()
-	settings := settings_load(path_join({dir, "Saber.ini"}))
-	if settings.shell_startup do run_startup_programs(exe)
-
-	// pass the first start's arguments on (e.g. --play-disc), never after a crash
-	extra := strings.builder_make()
-	for a in os.args[1:] do fmt.sbprintf(&extra, " %s", quote_arg(a))
-	first_args := strings.to_string(extra)
-
-	quick_crashes := 0
-	first := true
-	for {
-		cmd := fmt.tprintf("\"%s\" %s%s", exe, SUPERVISED_ARG, first ? first_args : "")
-		first = false
-		started := time.tick_now()
-		pi, ok := spawn_process(exe, cmd, dir)
-		if !ok {
-			crash_log_line("Supervisor: couldn't start Saber (error %d); starting Explorer", win.GetLastError())
-			open_desktop()
-			return true
-		}
-		win.WaitForSingleObject(pi.hProcess, win.INFINITE)
-		code: win.DWORD
-		win.GetExitCodeProcess(pi.hProcess, &code)
-		win.CloseHandle(pi.hProcess)
-		win.CloseHandle(pi.hThread)
-		free_all(context.temp_allocator)
-
-		if code == 0 || shutting_down() do return true
-		if code == SUPERVISED_RESTART {
-			quick_crashes = 0
-			continue
-		}
-		lived := time.duration_seconds(time.tick_since(started))
-		quick_crashes = lived < QUICK_CRASH_SEC ? quick_crashes + 1 : 1
-		crash_log_line("Supervisor: Saber ended with code 0x%08X after %.0f s", u32(code), lived)
-		if quick_crashes >= QUICK_CRASH_LIMIT {
-			crash_log_line("Supervisor: Saber keeps crashing; starting Explorer instead")
-			open_desktop()
-			return true
-		}
-		win.Sleep(500)
-	}
-}
-
-// ======== disc_windows ========
-
-// Raw optical drive access for retro_disc.odin / retro_dreamcast.odin, through the CD-ROM IOCTLs.
+// Raw optical drive access for disc.odin / install.odin, through the CD-ROM IOCTLs.
 
 IOCTL_CDROM_READ_TOC :: 0x00024000
 IOCTL_CDROM_RAW_READ :: 0x0002403E
@@ -575,7 +437,8 @@ disc_close :: proc(h: Disc_Handle) {
 	win.CloseHandle(h)
 }
 
-disc_last_error :: proc() -> int {
+// The calling thread's last OS error code (after a failed disc_open, spawn_process...).
+last_error :: proc() -> int {
 	return int(win.GetLastError())
 }
 
@@ -618,13 +481,14 @@ disc_profile :: proc(h: Disc_Handle) -> u16 {
 	return u16(out[6]) << 8 | u16(out[7])
 }
 
-// ======== drives_windows ========
+// ======== drives ========
 
 foreign import kernel32 "system:Kernel32.lib"
 
 @(default_calling_convention = "stdcall")
 foreign kernel32 {
 	GetLogicalDrives :: proc() -> u32 ---
+	GetLocalTime :: proc(st: ^win.SYSTEMTIME) ---
 	CreateMutexW :: proc(lpMutexAttributes: rawptr, bInitialOwner: win.BOOL, lpName: win.LPCWSTR) -> win.HANDLE ---
 	GetDriveTypeW :: proc(lpRootPathName: win.LPCWSTR) -> u32 ---
 	GetVolumeInformationW :: proc(
@@ -694,7 +558,7 @@ disk_free_bytes :: proc(dir: string) -> (i64, bool) {
 	return i64(free), true
 }
 
-// ======== hwgl_windows ========
+// ======== hw_gl ========
 
 // WGL side of retro_hw.odin: the core's GL context, sharing objects with raylib's.
 
@@ -833,7 +697,7 @@ hw_gl_destroy :: proc(g: ^Hw_Gl) {
 	g^ = {}
 }
 
-// ======== movies_windows ========
+// ======== movies ========
 
 // Windows side of movies.odin: Explorer thumbnails, hidden helper processes, players.
 
@@ -870,7 +734,7 @@ extract_thumb_shell :: proc(video_path, dest_png: string) -> bool {
 	if !ok do return false
 	defer rl.UnloadImage(img)
 	if img.width < 64 || img.height < 64 do return false
-	return rl.ExportImage(img, text_cs(dest_png))
+	return rl.ExportImage(img, strings.clone_to_cstring(dest_png, context.temp_allocator))
 }
 
 // Decodes anything Explorer can thumbnail (video frames, and JPG/WebP images that
@@ -1007,9 +871,9 @@ thumbs_com_init :: proc() {
 	win.CoInitializeEx(nil, .APARTMENTTHREADED)
 }
 
-// ======== online_windows ========
+// ======== online ========
 
-// wininet transport for online.odin.
+// wininet transport for net.odin (http_fetch / download_fetch).
 
 HINTERNET :: distinct rawptr
 
@@ -1041,120 +905,219 @@ load_wininet :: proc() -> bool {
 	return InternetOpenW != nil && InternetOpenUrlW != nil && InternetReadFile != nil && InternetCloseHandle != nil && HttpQueryInfoW != nil
 }
 
-// Downloads r.url into body and sets r.status. On failure sets r.err and returns false.
-http_fetch :: proc(r: ^Http_Request, body: ^[dynamic]u8) -> bool {
-	if !load_wininet() {
-		r.err = strings.clone("wininet.dll unavailable")
-		return false
+// One HTTP(S) GET in progress: http_open, then http_status / http_length / http_read, http_close.
+Http_Conn :: struct {
+	session, request: HINTERNET,
+}
+
+// Opens `url` (headers: extra "Name: value" CRLF lines). err (temp) is set when it couldn't.
+http_open :: proc(url, headers: string) -> (conn: Http_Conn, err: string) {
+	if !load_wininet() do return {}, "wininet.dll unavailable"
+	conn.session = InternetOpenW(win.L("Saber/1.0"), 0, nil, nil, 0)
+	if conn.session == nil do return {}, "Couldn't start an internet session"
+	wh: win.LPCWSTR = headers != "" ? win.utf8_to_wstring(headers) : nil
+	conn.request = InternetOpenUrlW(conn.session, win.utf8_to_wstring(url), wh, wh != nil ? 0xFFFFFFFF : 0, INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_UI, 0)
+	if conn.request == nil {
+		err = fmt.tprintf("Couldn't connect (error %d)", win.GetLastError())
+		InternetCloseHandle(conn.session)
+		return {}, err
 	}
-	hnet := InternetOpenW(win.L("Saber/1.0"), 0, nil, nil, 0)
-	if hnet == nil {
-		r.err = strings.clone("Couldn't start an internet session")
-		return false
-	}
-	defer InternetCloseHandle(hnet)
-	headers: win.LPCWSTR = r.headers != "" ? win.utf8_to_wstring(r.headers) : nil
-	h := InternetOpenUrlW(hnet, win.utf8_to_wstring(r.url), headers, headers != nil ? 0xFFFFFFFF : 0, INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_UI, 0)
-	if h == nil {
-		r.err = fmt.aprintf("Couldn't connect (error %d)", win.GetLastError())
-		return false
-	}
-	defer InternetCloseHandle(h)
+	return conn, ""
+}
+
+http_close :: proc(conn: Http_Conn) {
+	InternetCloseHandle(conn.request)
+	InternetCloseHandle(conn.session)
+}
+
+// The response's status code (0 = unknown).
+http_status :: proc(conn: Http_Conn) -> int {
 	status: u32
 	sz := u32(size_of(status))
-	HttpQueryInfoW(h, HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER, &status, &sz, nil)
-	r.status = int(status)
-	length: u32
-	sz = u32(size_of(length))
-	if HttpQueryInfoW(h, HTTP_QUERY_CONTENT_LENGTH | HTTP_QUERY_FLAG_NUMBER, &length, &sz, nil) do sync.atomic_store(&r.total, i64(length))
+	HttpQueryInfoW(conn.request, HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER, &status, &sz, nil)
+	return int(status)
+}
 
-	buf: [16 * 1024]u8
-	for {
-		if http_killed(r) {
-			r.err = strings.clone("Online Mode was turned off")
-			return false
+// Content-Length, 0 = not sent. Read as text: files can be over 4 GB.
+http_length :: proc(conn: Http_Conn) -> i64 {
+	length: i64
+	lbuf: [32]u16
+	lsz := u32(size_of(lbuf))
+	if HttpQueryInfoW(conn.request, HTTP_QUERY_CONTENT_LENGTH, &lbuf[0], &lsz, nil) {
+		for ch in lbuf[:lsz / 2] {
+			if ch < '0' || ch > '9' do break
+			length = length * 10 + i64(ch - '0')
 		}
-		got: u32
-		if !InternetReadFile(h, &buf[0], len(buf), &got) {
-			r.err = strings.clone("Connection dropped")
-			return false
-		}
-		if got == 0 do break
-		append(body, ..buf[:got])
-		sync.atomic_store(&r.got, i64(len(body)))
-		if len(body) > HTTP_MAX_BYTES {
-			r.err = strings.clone("Response too large")
-			return false
-		}
+	}
+	return length
+}
+
+// The next bytes of the body into buf; n = 0 at the end, ok = false when the connection dropped.
+http_read :: proc(conn: Http_Conn, buf: []u8) -> (n: int, ok: bool) {
+	got: u32
+	if !InternetReadFile(conn.request, raw_data(buf), u32(len(buf)), &got) do return 0, false
+	return int(got), true
+}
+
+// ======== websockets ========
+
+// winhttp transport for net.odin's Ws_Exchange (wininet has no WebSockets; winhttp does, Windows 8+).
+// Blocking calls, run on a worker thread: ws_open, then ws_send / ws_receive, ws_close.
+
+WinHttpOpen: proc "system" (agent: win.LPCWSTR, access: u32, proxy, bypass: win.LPCWSTR, flags: u32) -> HINTERNET
+WinHttpConnect: proc "system" (h: HINTERNET, server: win.LPCWSTR, port: u16, reserved: u32) -> HINTERNET
+WinHttpOpenRequest: proc "system" (h: HINTERNET, verb, object, version, referrer: win.LPCWSTR, accept: rawptr, flags: u32) -> HINTERNET
+WinHttpSetOption: proc "system" (h: HINTERNET, option: u32, buf: rawptr, len: u32) -> win.BOOL
+WinHttpSetTimeouts: proc "system" (h: HINTERNET, resolve, connect, send, receive: c.int) -> win.BOOL
+WinHttpSendRequest: proc "system" (h: HINTERNET, headers: win.LPCWSTR, headers_len: u32, optional: rawptr, optional_len, total_len: u32, ctx: uintptr) -> win.BOOL
+WinHttpReceiveResponse: proc "system" (h: HINTERNET, reserved: rawptr) -> win.BOOL
+WinHttpQueryHeaders: proc "system" (h: HINTERNET, level: u32, name: win.LPCWSTR, buf: rawptr, len: ^u32, index: ^u32) -> win.BOOL
+WinHttpCloseHandle: proc "system" (h: HINTERNET) -> win.BOOL
+WinHttpWebSocketCompleteUpgrade: proc "system" (h: HINTERNET, ctx: uintptr) -> HINTERNET
+WinHttpWebSocketSend: proc "system" (h: HINTERNET, kind: u32, buf: rawptr, len: u32) -> u32
+WinHttpWebSocketReceive: proc "system" (h: HINTERNET, buf: rawptr, len: u32, read: ^u32, kind: ^u32) -> u32
+WinHttpWebSocketClose: proc "system" (h: HINTERNET, status: u16, reason: rawptr, reason_len: u32) -> u32
+
+WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY :: 4
+WINHTTP_FLAG_SECURE :: 0x00800000
+WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET :: 114
+WS_BINARY_MESSAGE :: 0
+WS_BINARY_FRAGMENT :: 1
+WS_UTF8_MESSAGE :: 2
+WS_UTF8_FRAGMENT :: 3
+WS_CLOSE :: 4
+
+winhttp_lock: sync.Mutex
+
+load_winhttp :: proc() -> bool {
+	sync.mutex_lock(&winhttp_lock)
+	defer sync.mutex_unlock(&winhttp_lock)
+	if WinHttpOpen != nil do return true
+	m := win.LoadLibraryW(win.L("winhttp.dll"))
+	if m == nil do return false
+	WinHttpOpen = auto_cast win.GetProcAddress(m, "WinHttpOpen")
+	WinHttpConnect = auto_cast win.GetProcAddress(m, "WinHttpConnect")
+	WinHttpOpenRequest = auto_cast win.GetProcAddress(m, "WinHttpOpenRequest")
+	WinHttpSetOption = auto_cast win.GetProcAddress(m, "WinHttpSetOption")
+	WinHttpSetTimeouts = auto_cast win.GetProcAddress(m, "WinHttpSetTimeouts")
+	WinHttpSendRequest = auto_cast win.GetProcAddress(m, "WinHttpSendRequest")
+	WinHttpReceiveResponse = auto_cast win.GetProcAddress(m, "WinHttpReceiveResponse")
+	WinHttpQueryHeaders = auto_cast win.GetProcAddress(m, "WinHttpQueryHeaders")
+	WinHttpCloseHandle = auto_cast win.GetProcAddress(m, "WinHttpCloseHandle")
+	WinHttpWebSocketCompleteUpgrade = auto_cast win.GetProcAddress(m, "WinHttpWebSocketCompleteUpgrade")
+	WinHttpWebSocketSend = auto_cast win.GetProcAddress(m, "WinHttpWebSocketSend")
+	WinHttpWebSocketReceive = auto_cast win.GetProcAddress(m, "WinHttpWebSocketReceive")
+	WinHttpWebSocketClose = auto_cast win.GetProcAddress(m, "WinHttpWebSocketClose")
+	if WinHttpWebSocketCompleteUpgrade == nil || WinHttpWebSocketReceive == nil || WinHttpCloseHandle == nil {
+		WinHttpOpen = nil // Windows 7: no WebSockets
+		return false
 	}
 	return true
 }
 
-// Streams d.url into `part` for downloads.odin, resuming at `offset` (a Range request; a server
-// that answers 200 instead restarts the file). Returns "" on success, else the error.
-download_fetch :: proc(d: ^Download_Job, part: string, offset: i64) -> string {
-	if !load_wininet() do return "wininet.dll unavailable"
-	hnet := InternetOpenW(win.L("Saber/1.0"), 0, nil, nil, 0)
-	if hnet == nil do return "Couldn't start an internet session"
-	defer InternetCloseHandle(hnet)
-	headers := d.headers
-	if offset > 0 do headers = fmt.tprintf("%sRange: bytes=%d-\r\n", headers, offset)
-	wh: win.LPCWSTR = headers != "" ? win.utf8_to_wstring(headers) : nil
-	h := InternetOpenUrlW(hnet, win.utf8_to_wstring(d.url), wh, wh != nil ? 0xFFFFFFFF : 0, INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_UI, 0)
-	if h == nil do return fmt.tprintf("Couldn't connect (error %d)", win.GetLastError())
-	defer InternetCloseHandle(h)
-	status: u32
-	sz := u32(size_of(status))
-	HttpQueryInfoW(h, HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER, &status, &sz, nil)
-	offset := offset
-	switch status {
-	case 206:
-	case 200: offset = 0 // no resume: start over
-	case 416:
-		if offset > 0 { // the .part is already whole
-			sync.atomic_store(&d.got, offset)
-			sync.atomic_store(&d.total, offset)
-			return ""
-		}
-		return "HTTP 416"
-	case: return fmt.tprintf("HTTP %d", status)
-	}
-	length: u64
-	lbuf: [32]u16
-	lsz := u32(size_of(lbuf))
-	// Content-Length as text: files can be over 4 GB
-	if HttpQueryInfoW(h, HTTP_QUERY_CONTENT_LENGTH, &lbuf[0], &lsz, nil) {
-		for ch in lbuf[:lsz / 2] {
-			if ch < '0' || ch > '9' do break
-			length = length * 10 + u64(ch - '0')
-		}
-	}
-	if length > 0 do sync.atomic_store(&d.total, offset + i64(length))
-	sync.atomic_store(&d.got, offset)
-
-	flags: os.File_Flags = {.Write, .Create}
-	flags += offset > 0 ? {.Append} : {.Trunc}
-	f, ferr := os.open(part, flags)
-	if ferr != nil do return fmt.tprintf("Couldn't write %s", part)
-	defer os.close(f)
-	buf := make([]u8, 256 * 1024, context.temp_allocator)
-	got := offset
-	for {
-		if download_killed(d) do return sync.atomic_load(&d.cancel) ? "Cancelled" : "Online Mode was turned off"
-		n: u32
-		if !InternetReadFile(h, raw_data(buf), u32(len(buf)), &n) do return "Connection dropped (it resumes next time)"
-		if n == 0 do break
-		if _, werr := os.write(f, buf[:n]); werr != nil do return "Couldn't write to disk (full?)"
-		got += i64(n)
-		sync.atomic_store(&d.got, got)
-	}
-	if t := sync.atomic_load(&d.total); t > 0 && got < t do return "Connection dropped (it resumes next time)"
-	return ""
+// One open WebSocket.
+Ws_Conn :: struct {
+	session, connect, socket: HINTERNET,
 }
 
-// ======== session_windows ========
+// Connects to a ws:// or wss:// URL. timeout_ms bounds connecting (receiving: see ws_abort).
+// err (temp) is set when it couldn't.
+ws_open :: proc(url: string, timeout_ms: u32) -> (conn: Ws_Conn, err: string) {
+	if !load_winhttp() do return {}, "WebSockets need Windows 8 or newer (winhttp.dll)"
+	secure: bool
+	rest: string
+	switch {
+	case strings.has_prefix(url, "wss://"): secure, rest = true, url[6:]
+	case strings.has_prefix(url, "ws://"):  secure, rest = false, url[5:]
+	case: return {}, "not a ws:// or wss:// URL"
+	}
+	hostport, path := rest, "/"
+	if i := strings.index_any(rest, "/?"); i >= 0 {
+		hostport = rest[:i]
+		path = rest[i:]
+		if path[0] == '?' do path = fmt.tprintf("/%s", path)
+	}
+	host := hostport
+	port: u16 = secure ? 443 : 80
+	if i := strings.last_index_byte(hostport, ':'); i >= 0 && !strings.contains(hostport[i:], "]") {
+		host = hostport[:i]
+		if n, ok := strconv.parse_uint(hostport[i + 1:], 10); ok && n > 0 && n < 65536 do port = u16(n)
+	}
+	if host == "" do return {}, "the URL has no host"
 
-// Windows side of session.odin: process launch/tracking, window search, XInput guide button.
+	conn.session = WinHttpOpen(win.L("Saber/1.0"), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, nil, nil, 0)
+	if conn.session == nil do conn.session = WinHttpOpen(win.L("Saber/1.0"), 0, nil, nil, 0) // before Windows 8.1
+	if conn.session == nil do return {}, "Couldn't start an internet session"
+	t := c.int(timeout_ms)
+	WinHttpSetTimeouts(conn.session, t, t, t, t)
+	fail :: proc(conn: ^Ws_Conn, req: HINTERNET, what: string) -> string {
+		e := fmt.tprintf("%s (error %d)", what, win.GetLastError())
+		if req != nil do WinHttpCloseHandle(req)
+		ws_close(conn^)
+		conn^ = {}
+		return e
+	}
+	conn.connect = WinHttpConnect(conn.session, win.utf8_to_wstring(host), port, 0)
+	if conn.connect == nil do return {}, fail(&conn, nil, "Couldn't reach the server")
+	req := WinHttpOpenRequest(conn.connect, win.L("GET"), win.utf8_to_wstring(path), nil, nil, nil, secure ? WINHTTP_FLAG_SECURE : 0)
+	if req == nil do return {}, fail(&conn, nil, "Couldn't open the request")
+	if !WinHttpSetOption(req, WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, nil, 0) do return {}, fail(&conn, req, "WebSockets unavailable")
+	if !WinHttpSendRequest(req, nil, 0, nil, 0, 0, 0) do return {}, fail(&conn, req, "Couldn't connect")
+	if !WinHttpReceiveResponse(req, nil) do return {}, fail(&conn, req, "No answer")
+	status: u32
+	sz := u32(size_of(status))
+	WinHttpQueryHeaders(req, HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER, nil, &status, &sz, nil)
+	if status != 101 {
+		WinHttpCloseHandle(req)
+		ws_close(conn)
+		return {}, fmt.tprintf("The server refused the WebSocket (HTTP %d)", status)
+	}
+	conn.socket = WinHttpWebSocketCompleteUpgrade(req, 0)
+	if conn.socket == nil do return {}, fail(&conn, req, "WebSocket upgrade failed")
+	WinHttpCloseHandle(req)
+	return conn, ""
+}
+
+// Sends one text message.
+ws_send :: proc(conn: Ws_Conn, text: string) -> bool {
+	return WinHttpWebSocketSend(conn.socket, WS_UTF8_MESSAGE, raw_data(text), u32(len(text))) == 0
+}
+
+// Appends the next whole message to out. closed = the server closed the socket; err (temp) on failure
+// (a timeout included).
+ws_receive :: proc(conn: Ws_Conn, out: ^[dynamic]u8, max_bytes: int) -> (closed: bool, err: string) {
+	buf: [16 * 1024]u8
+	for {
+		got, kind: u32
+		if e := WinHttpWebSocketReceive(conn.socket, &buf[0], u32(len(buf)), &got, &kind); e != 0 {
+			return false, e == 12002 ? "Timed out" : fmt.tprintf("Connection dropped (error %d)", e)
+		}
+		if kind == WS_CLOSE do return true, ""
+		append(out, ..buf[:got])
+		if len(out) > max_bytes do return false, "Message too large"
+		if kind == WS_UTF8_MESSAGE || kind == WS_BINARY_MESSAGE do return false, ""
+	}
+}
+
+// From another thread: closes the socket under a blocked ws_receive, which then fails (winhttp
+// ignores receive timeouts on WebSockets, so this is how a quiet server is given up on). The
+// worker's ws_close must then get the conn with socket = nil.
+ws_abort :: proc(conn: Ws_Conn) {
+	if conn.socket != nil do WinHttpCloseHandle(conn.socket)
+}
+
+ws_close :: proc(conn: Ws_Conn) {
+	if conn.socket != nil {
+		WinHttpWebSocketClose(conn.socket, 1000, nil, 0)
+		WinHttpCloseHandle(conn.socket)
+	}
+	if conn.connect != nil do WinHttpCloseHandle(conn.connect)
+	if conn.session != nil do WinHttpCloseHandle(conn.session)
+}
+
+// ======== session ========
+
+// Process launch / tracking for library.odin's sessions, window search, XInput guide button.
 
 Proc_Info :: win.PROCESS_INFORMATION
 Proc_Handle :: win.HANDLE
@@ -1215,17 +1178,20 @@ spawn_hidden :: proc(exe, cmd, work_dir: string) -> (Proc_Info, bool) {
 	return pi, bool(ok)
 }
 
+// Blocks until the process ends; its exit code (0 when it can't be read).
+proc_wait :: proc(h: Proc_Handle) -> u32 {
+	win.WaitForSingleObject(h, win.INFINITE)
+	exit: win.DWORD
+	win.GetExitCodeProcess(h, &exit)
+	return u32(exit)
+}
+
 // The exit code once the process has ended (done = false while it still runs).
 proc_exit_code :: proc(h: Proc_Handle) -> (code: u32, done: bool) {
 	if win.WaitForSingleObject(h, 0) == win.WAIT_TIMEOUT do return 0, false
 	exit: win.DWORD
 	if !win.GetExitCodeProcess(h, &exit) do return max(u32), true
 	return u32(exit), true
-}
-
-Proc_Row :: struct {
-	pid, ppid: u32,
-	named:     bool, // exe name matched `match_name`
 }
 
 // Every running process, from one Toolhelp snapshot. -1 when the snapshot fails.
@@ -1251,14 +1217,14 @@ snapshot_processes :: proc(rows: []Proc_Row, match_name: string) -> int {
 }
 
 Window_Search :: struct {
-	s:     ^Session,
-	best:  win.HWND,
-	area:  i32,
+	pids: []u32,
+	best: win.HWND,
+	area: i32,
 }
 
-// Largest visible, non-minimized top-level window owned by the session.
-session_find_window :: proc(s: ^Session) -> win.HWND {
-	search := Window_Search{s = s}
+// Largest visible, non-minimized top-level window owned by one of `pids`; nil when none.
+pids_main_window :: proc(pids: []u32) -> Window_Handle {
+	search := Window_Search{pids = pids}
 	EnumWindows(proc "system" (hwnd: win.HWND, lp: win.LPARAM) -> win.BOOL {
 		ws := (^Window_Search)(rawptr(uintptr(lp)))
 		if !IsWindowVisible(hwnd) || IsIconic(hwnd) do return true
@@ -1266,7 +1232,7 @@ session_find_window :: proc(s: ^Session) -> win.HWND {
 		pid: win.DWORD
 		GetWindowThreadProcessId(hwnd, &pid)
 		found := false
-		for p in ws.s.pids[:ws.s.pid_count] {
+		for p in ws.pids {
 			if p == pid {
 				found = true
 				break
@@ -1285,36 +1251,79 @@ session_find_window :: proc(s: ^Session) -> win.HWND {
 	return search.best
 }
 
-session_close :: proc(s: ^Session) {
-	// Ask nicely first: post WM_CLOSE to every window of every tracked process.
+Title_Search :: struct {
+	pids:   []u32,
+	titles: [dynamic]string,
+}
+
+// The titles of every visible top-level window owned by one of `pids` (temp), e.g. the caption of
+// an error box a program shows.
+pids_window_titles :: proc(pids: []u32) -> []string {
+	search := Title_Search{pids = pids, titles = make([dynamic]string, context.temp_allocator)}
 	EnumWindows(proc "system" (hwnd: win.HWND, lp: win.LPARAM) -> win.BOOL {
-		ss := (^Session)(rawptr(uintptr(lp)))
+		context = runtime.default_context()
+		ts := (^Title_Search)(rawptr(uintptr(lp)))
+		if !IsWindowVisible(hwnd) do return true
 		pid: win.DWORD
 		GetWindowThreadProcessId(hwnd, &pid)
-		for p in ss.pids[:ss.pid_count] {
+		for p in ts.pids {
+			if p != pid do continue
+			buf: [256]u16
+			n := GetWindowTextW(hwnd, &buf[0], i32(len(buf)))
+			if n > 0 {
+				if s, err := win.utf16_to_utf8(buf[:n], ts.titles.allocator); err == nil do append(&ts.titles, s)
+			}
+			break
+		}
+		return true
+	}, win.LPARAM(uintptr(&search)))
+	return search.titles[:]
+}
+
+// Asks nicely: posts WM_CLOSE to every visible window of every process in `pids`.
+pids_close :: proc(pids: []u32) {
+	pids := pids
+	EnumWindows(proc "system" (hwnd: win.HWND, lp: win.LPARAM) -> win.BOOL {
+		list := (^[]u32)(rawptr(uintptr(lp)))^
+		pid: win.DWORD
+		GetWindowThreadProcessId(hwnd, &pid)
+		for p in list {
 			if p == pid && IsWindowVisible(hwnd) {
 				PostMessageW(hwnd, win.WM_CLOSE, 0, 0)
 				break
 			}
 		}
 		return true
-	}, win.LPARAM(uintptr(s)))
+	}, win.LPARAM(uintptr(&pids)))
 }
 
-session_kill :: proc(s: ^Session) {
-	for p in s.pids[:s.pid_count] {
+// Ends every process in `pids`, and `root` (the launched process itself).
+pids_kill :: proc(pids: []u32, root: Proc_Handle) {
+	for p in pids {
 		h := win.OpenProcess(win.PROCESS_TERMINATE, false, p)
 		if h != nil {
 			win.TerminateProcess(h, 1)
 			win.CloseHandle(h)
 		}
 	}
-	win.TerminateProcess(s.handle, 1)
+	win.TerminateProcess(root, 1)
 }
 
-// Suspends (freeze) or resumes every tracked process: the overlay's freeze_in_overlay. ntdll's
+// Commits `mb` MiB and frees it at once. Windows grows a system-managed page file for an ordinary
+// commit like this, but not for a pagefile-backed section (CreateFileMapping), which then fails with
+// ERROR_NO_SYSTEM_RESOURCES; an emulator that maps its console's RAM as one (Eden: 4 GiB) can start
+// right after this. Nothing is touched, so no RAM is used. false = Windows couldn't commit that much.
+ensure_commit :: proc(mb: int) -> bool {
+	if mb <= 0 do return true
+	p := win.VirtualAlloc(nil, uint(mb) << 20, win.MEM_RESERVE | win.MEM_COMMIT, win.PAGE_READWRITE)
+	if p == nil do return false
+	win.VirtualFree(p, 0, win.MEM_RELEASE)
+	return true
+}
+
+// Suspends (freeze) or resumes every process in `pids`: the overlay's freeze_in_overlay. ntdll's
 // NtSuspendProcess / NtResumeProcess nest like SuspendThread, so calls must pair up.
-session_freeze :: proc(s: ^Session, freeze: bool) {
+pids_freeze :: proc(pids: []u32, freeze: bool) {
 	@(static) suspend, resume: proc "system" (h: win.HANDLE) -> i32
 	if suspend == nil {
 		nt := win.GetModuleHandleW(win.L("ntdll.dll"))
@@ -1323,7 +1332,7 @@ session_freeze :: proc(s: ^Session, freeze: bool) {
 		resume = auto_cast win.GetProcAddress(nt, "NtResumeProcess")
 		if suspend == nil || resume == nil do return
 	}
-	for p in s.pids[:s.pid_count] {
+	for p in pids {
 		h := win.OpenProcess(PROCESS_SUSPEND_RESUME, false, p)
 		if h == nil do continue
 		if freeze do suspend(h)
@@ -1384,6 +1393,105 @@ xinput_guide_down :: proc() -> bool {
 	return down
 }
 
+// Every XInput pad merged into one (buttons or'ed, each stick / trigger the one furthest from rest),
+// for the virtual cursor. Read straight from XInput, so it works while another program has the focus.
+xinput_pad :: proc() -> (pad: Pad_State, ok: bool) {
+	xinput_init()
+	if xinput_get_state_ex == nil do return
+	now := rl.GetTime()
+	probe := now >= xinput_probe_at
+	if probe do xinput_probe_at = now + 2
+	far :: proc(cur: ^f32, v: f32) {if abs(v) > abs(cur^) do cur^ = v}
+	stick :: proc(v: i16) -> f32 {return max(f32(v) / 32767, -1)}
+	for i in 0 ..< 4 {
+		if !xinput_connected[i] && !probe do continue
+		st: XInput_State
+		xinput_connected[i] = xinput_get_state_ex(u32(i), &st) == 0
+		if !xinput_connected[i] do continue
+		ok = true
+		pad.buttons |= st.buttons
+		far(&pad.lx, stick(st.lx))
+		far(&pad.ly, -stick(st.ly)) // XInput's y is up, Pad_State's down
+		far(&pad.rx, stick(st.rx))
+		far(&pad.ry, -stick(st.ry))
+		pad.lt = max(pad.lt, f32(st.lt) / 255)
+		pad.rt = max(pad.rt, f32(st.rt) / 255)
+	}
+	return
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic mouse (virtual cursor)
+
+// Moves the pointer by (dx, dy) pixels, as real mouse input: an absolute SendInput move (no pointer
+// acceleration) to where the pointer is now plus (dx, dy), kept on the desktop. SetCursorPos only
+// teleported the system pointer: programs that follow the mouse through raw input or draw their own
+// pointer never saw it move, so their idea of where the pointer was (and where a click lands) drifted.
+mouse_move :: proc(dx, dy: int) {
+	if GetCursorPos == nil || GetSystemMetrics == nil || SendInput == nil do return
+	p: win.POINT
+	if !GetCursorPos(&p) do return
+	// the whole desktop, every monitor (same DPI space as GetCursorPos)
+	vx, vy := GetSystemMetrics(76), GetSystemMetrics(77) // SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN
+	vw, vh := GetSystemMetrics(78), GetSystemMetrics(79) // SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN
+	if vw <= 1 || vh <= 1 do return
+	x := clamp(p.x + i32(dx), vx, vx + vw - 1)
+	y := clamp(p.y + i32(dy), vy, vy + vh - 1)
+	in_: win.INPUT
+	in_.type = .MOUSE
+	// 0..65535 across the virtual desktop, rounded to the pixel's own spot
+	in_.mi.dx = i32((i64(x - vx) * 65535 + i64(vw - 1) / 2) / i64(vw - 1))
+	in_.mi.dy = i32((i64(y - vy) * 65535 + i64(vh - 1) / 2) / i64(vh - 1))
+	in_.mi.dwFlags = win.MOUSEEVENTF_MOVE | win.MOUSEEVENTF_ABSOLUTE | win.MOUSEEVENTF_VIRTUALDESK | win.MOUSEEVENTF_MOVE_NOCOALESCE
+	SendInput(1, &in_, size_of(win.INPUT))
+}
+
+// ---------------------------------------------------------------------------
+// On-screen keyboard (virtual cursor's Y): Windows' own osk.exe. It never takes the focus, so its keys
+// (clicked with the cursor) type into the program that has it.
+
+OSK_CLASS :: "OSKMainClass"
+
+screen_keyboard_visible :: proc() -> bool {
+	return FindWindowW != nil && FindWindowW(win.L(OSK_CLASS), nil) != nil
+}
+
+// Opens it. ShellExecute, not CreateProcess: osk.exe's manifest asks for uiAccess, which
+// CreateProcess refuses from a normal program (ERROR_ELEVATION_REQUIRED).
+screen_keyboard_open :: proc() -> bool {
+	if screen_keyboard_visible() do return true
+	r := win.ShellExecuteW(nil, win.L("open"), win.L("osk.exe"), nil, nil, win.SW_SHOWNOACTIVATE)
+	return uintptr(r) > 32
+}
+
+screen_keyboard_close :: proc() {
+	if FindWindowW == nil || PostMessageW == nil do return
+	if h := FindWindowW(win.L(OSK_CLASS), nil); h != nil do PostMessageW(h, win.WM_CLOSE, 0, 0)
+}
+
+// Presses (down) or releases a mouse button where the pointer is.
+mouse_button :: proc(button: Mouse_Button, down: bool) {
+	if SendInput == nil do return
+	in_: win.INPUT
+	in_.type = .MOUSE
+	switch button {
+	case .Left:   in_.mi.dwFlags = down ? win.MOUSEEVENTF_LEFTDOWN : win.MOUSEEVENTF_LEFTUP
+	case .Right:  in_.mi.dwFlags = down ? win.MOUSEEVENTF_RIGHTDOWN : win.MOUSEEVENTF_RIGHTUP
+	case .Middle: in_.mi.dwFlags = down ? win.MOUSEEVENTF_MIDDLEDOWN : win.MOUSEEVENTF_MIDDLEUP
+	}
+	SendInput(1, &in_, size_of(win.INPUT))
+}
+
+// Turns the wheel by `notches` (positive = up / right).
+mouse_wheel :: proc(notches: int, horizontal := false) {
+	if SendInput == nil || notches == 0 do return
+	in_: win.INPUT
+	in_.type = .MOUSE
+	in_.mi.dwFlags = horizontal ? win.MOUSEEVENTF_HWHEEL : win.MOUSEEVENTF_WHEEL
+	in_.mi.mouseData = transmute(win.DWORD)i32(notches * 120) // WHEEL_DELTA per notch
+	SendInput(1, &in_, size_of(win.INPUT))
+}
+
 // ---------------------------------------------------------------------------
 
 // Screen grab of the running game used as the overlay backdrop. Downscaled so the
@@ -1418,9 +1526,9 @@ capture_screen :: proc() -> (rl.Texture2D, bool) {
 	return tex, tex.id != 0
 }
 
-// ======== settings_windows ========
+// ======== launch mode / power ========
 
-// Windows side of settings.odin: launch mode (registry), power actions, the desktop.
+// Launch mode (registry), power actions, the desktop, the local clock.
 
 foreign import advapi32 "system:Advapi32.lib"
 
@@ -1600,6 +1708,13 @@ system_shutdown :: proc() -> bool {
 	return ExitWindowsEx != nil && bool(ExitWindowsEx(EWX_SHUTDOWN | EWX_POWEROFF | EWX_FORCEIFHUNG, 0))
 }
 
+// Today on the local clock; weekday 0 = Sunday.
+local_date :: proc() -> (year, month, day, weekday: int) {
+	st: win.SYSTEMTIME
+	GetLocalTime(&st)
+	return int(st.year), int(st.month), int(st.day), int(st.day_of_week)
+}
+
 open_desktop :: proc() {
 	if pi, ok := spawn_process("", "explorer.exe", ""); ok {
 		win.CloseHandle(pi.hProcess)
@@ -1607,7 +1722,7 @@ open_desktop :: proc() {
 	}
 }
 
-// ======== shell_startup_windows ========
+// ======== shell_startup ========
 
 // As the account shell Saber takes over a job of Explorer's: starting the programs that
 // run at sign-in (Run keys + Startup folders: Steam, GPU / vendor tools, controller
@@ -1620,8 +1735,7 @@ STARTUP_DONE_VALUE :: "SaberStartupDone"
 ERROR_NO_MORE_ITEMS :: win.LSTATUS(259)
 
 run_startup_programs :: proc(self_exe: string) {
-	if reg_read_sz(VOLATILE_ENV, STARTUP_DONE_VALUE) != "" do return
-	_ = reg_write_sz(VOLATILE_ENV, STARTUP_DONE_VALUE, "1")
+	if !once_per_login(STARTUP_DONE_VALUE) do return
 	win.CoInitializeEx(nil, .APARTMENTTHREADED) // ShellExecute on .lnk files
 
 	started := 0
@@ -1633,6 +1747,14 @@ run_startup_programs :: proc(self_exe: string) {
 	started += startup_folder(&user_folder, win.HKEY_CURRENT_USER, self_exe)
 	started += startup_folder(&common_folder, win.HKEY_LOCAL_MACHINE, self_exe)
 	crash_log_line("Shell: started %d startup program(s)", started)
+}
+
+// True the first time it's asked for `name` in this sign-in (also across Saber restarts / crashes),
+// false after that: the flag is a value in HKCU\Volatile Environment, which Windows clears at logoff.
+once_per_login :: proc(name: string) -> bool {
+	if reg_read_sz(VOLATILE_ENV, name) != "" do return false
+	_ = reg_write_sz(VOLATILE_ENV, name, "1")
+	return true
 }
 
 // Task Manager's Startup tab: StartupApproved\<kind> holds a binary value per entry;
@@ -1710,7 +1832,7 @@ startup_folder :: proc(folder: ^win.GUID, approved_root: win.HKEY, self_exe: str
 	return count
 }
 
-// ======== window_windows ========
+// ======== window ========
 
 // All user32 calls go through this table. Static raylib exports CloseWindow, and
 // pulling in core:sys/windows' User32.lib import makes the link fail on the clash.
@@ -1745,6 +1867,10 @@ DestroyWindow: proc "system" (hWnd: win.HWND) -> win.BOOL
 SendInput: proc "system" (cInputs: win.UINT, pInputs: [^]win.INPUT, cbSize: i32) -> win.UINT
 MapVirtualKeyW: proc "system" (uCode, uMapType: win.UINT) -> win.UINT
 VkKeyScanW: proc "system" (ch: u16) -> i16
+GetCursorPos: proc "system" (lpPoint: ^win.POINT) -> win.BOOL
+SetCursorPos: proc "system" (X, Y: i32) -> win.BOOL
+FindWindowW: proc "system" (lpClassName, lpWindowName: win.LPCWSTR) -> win.HWND
+GetWindowTextW: proc "system" (hWnd: win.HWND, lpString: win.LPWSTR, nMaxCount: i32) -> i32
 
 @(init)
 load_user32 :: proc "contextless" () {
@@ -1781,6 +1907,10 @@ load_user32 :: proc "contextless" () {
 	SendInput = auto_cast win.GetProcAddress(mod, "SendInput")
 	MapVirtualKeyW = auto_cast win.GetProcAddress(mod, "MapVirtualKeyW")
 	VkKeyScanW = auto_cast win.GetProcAddress(mod, "VkKeyScanW")
+	GetCursorPos = auto_cast win.GetProcAddress(mod, "GetCursorPos")
+	SetCursorPos = auto_cast win.GetProcAddress(mod, "SetCursorPos")
+	FindWindowW = auto_cast win.GetProcAddress(mod, "FindWindowW")
+	GetWindowTextW = auto_cast win.GetProcAddress(mod, "GetWindowTextW")
 }
 
 MONITOR_DEFAULTTONEAREST :: 2
@@ -1789,7 +1919,8 @@ ASFW_ANY :: win.DWORD(0xFFFFFFFF)
 
 Window_Handle :: win.HWND
 
-native_hwnd :: proc() -> win.HWND {
+// Saber's own window.
+native_hwnd :: proc() -> Window_Handle {
 	return win.HWND(rl.GetWindowHandle())
 }
 
@@ -2037,17 +2168,20 @@ show_window_on_top :: proc(topmost: bool) {
 
 restore_after_child :: proc() {
 	show_window_on_top(false)
-	app.fit_check_at = 0
+	fit_check_at = 0
 }
 
 // Games that switch display modes often restore the desktop resolution a moment
 // after they exit; re-fit until the window matches the monitor again.
 FIT_INTERVAL :: 0.5
 
+@(private = "file")
+fit_check_at: f64
+
 keep_fullscreen :: proc() {
 	now := rl.GetTime()
-	if now < app.fit_check_at do return
-	app.fit_check_at = now + FIT_INTERVAL
+	if now < fit_check_at do return
+	fit_check_at = now + FIT_INTERVAL
 	hwnd := native_hwnd()
 	if hwnd == nil || !rl.IsWindowState({.BORDERLESS_WINDOWED_MODE}) || !IsWindowVisible(hwnd) do return
 	if window_rect(hwnd) != fullscreen_rect(hwnd) do fit_to_monitor(hwnd, nil, win.SWP_NOZORDER | win.SWP_NOACTIVATE)
@@ -2062,7 +2196,7 @@ pump_messages :: proc() {
 }
 
 // Sleep up to `ms`, waking early for window messages or when `handle` signals.
-msg_wait :: proc(handle: win.HANDLE, ms: u32) {
+msg_wait :: proc(handle: Proc_Handle, ms: u32) {
 	h := handle
 	if h != nil {
 		MsgWaitForMultipleObjects(1, &h, false, ms, win.QS_ALLINPUT)

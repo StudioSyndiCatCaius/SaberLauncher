@@ -9,6 +9,7 @@ import "core:strings"
 import "core:time"
 import "core:unicode/utf8"
 import rl "vendor:raylib"
+import "consoles"
 
 HEADER_H :: 84
 FOOTER_H :: 56
@@ -490,8 +491,10 @@ draw_footer :: proc(w, h: f32) {
 	case app.screen == .Settings: draw_hints(w, h, []Hint{{"A", "Select"}, {"B", "Home"}, {"LB / RB", "Menus"}, {"SELECT", "Power"}})
 	case app.screen == .Main:
 		draw_hints(w, h, []Hint{{"A", "Play"}, {"X", "Actions"}, {"Y", "Rescan"}, {"SELECT", "Options"}, {"LB / RB", "Menus"}, {"START", "Power"}})
+	case app.screen == .Library && lib_rail.focus:
+		draw_hints(w, h, []Hint{{"A", "Games"}, {"B", "Back"}, {"Y", "Close"}, {"LB / RB", "Menus"}})
 	case app.screen == .Library:
-		draw_hints(w, h, []Hint{{"A", "Play"}, {"X", "Actions"}, {"B", "Home"}, {"Y", "Rescan"}, {"LB / RB", "Menus"}})
+		draw_hints(w, h, []Hint{{"A", "Play"}, {"X", "Actions"}, {"B", "Home"}, {"Y", len(app.library_games) > 0 ? "Platforms" : "Rescan"}, {"LB / RB", "Menus"}})
 	case app.screen == .Apps:
 		draw_hints(w, h, []Hint{{"A", "Open"}, {"X", "Actions"}, {"B", "Home"}, {"Y", "Get Apps"}, {"LB / RB", "Menus"}})
 	case:
@@ -518,6 +521,8 @@ Card :: struct {
 	kind:        Card_Kind, // games: the glass is tinted by type (CARD_KIND_COL)
 	tag:         string,    // e.g. "PC", "PS2", "NES"
 	disc:        string,    // small tag in the art's top-left corner ("Disc 2", "Disc 1/3")
+	ribbon:      bool,      // GAMES: a diagonal platform band across a corner of the art (Settings > Platform banner)
+	platform:    Retro_Platform,
 }
 
 Card_Kind :: enum {
@@ -551,13 +556,15 @@ card_for :: proc(s: Screen, i: int) -> Card {
 	case .Library:
 		g := &app.library_games[i]
 		kind, tag := game_kind(g)
-		return {g.box, g.has_box, g.title, "NO ART", true, "", game_suspended(g) ? "Suspended" : "", kind, tag, g.disc_tag}
+		c := Card{g.box, g.has_box, g.title, "NO ART", true, "", game_suspended(g) ? "Suspended" : "", kind, tag, g.disc_tag, false, g.platform}
+		c.ribbon = !lib_rail.filtered && g.bios_dir == "" && app.settings.platform_banner != .Off // one platform shown: the band says nothing
+		return c
 	case .Movies:
 		m := &app.movies[i]
-		return {m.thumb, m.has_thumb, m.title, "VIDEO", false, "", "", .Other, "", ""}
+		return {m.thumb, m.has_thumb, m.title, "VIDEO", false, "", "", .Other, "", "", false, .None}
 	case .Apps:
 		a := &app.shell_apps[i]
-		return {a.icon, a.has_icon, a.title, "APP", true, app_is_autostart(a) ? "Autostart" : "", "", .Other, "", ""}
+		return {a.icon, a.has_icon, a.title, "APP", true, app_is_autostart(a) ? "Autostart" : "", "", .Other, "", "", false, .None}
 	}
 	return {}
 }
@@ -565,7 +572,7 @@ card_for :: proc(s: Screen, i: int) -> Card {
 game_card :: proc(g: ^Game) -> Card {
 	kind, tag := game_kind(g)
 	if g.bios_dir != "" do return {tex = bios_art, has_tex = bios_art_ok, title = g.title, placeholder = "BIOS", contain = true, badge = g.drive_label, kind = kind, tag = tag}
-	return {g.box, g.has_box, g.title, "NO ART", true, g.mod_name != "" ? fmt.tprintf("Modded : %s", g.mod_name) : "", game_suspended(g) ? "Suspended" : "", kind, tag, g.disc_tag}
+	return {g.box, g.has_box, g.title, "NO ART", true, g.mod_name != "" ? fmt.tprintf("Modded : %s", g.mod_name) : "", game_suspended(g) ? "Suspended" : "", kind, tag, g.disc_tag, false, g.platform}
 }
 
 fade_color :: proc(c: rl.Color, a: f32) -> rl.Color {
@@ -589,20 +596,23 @@ draw_card :: proc(c: Card, r: rl.Rectangle, hi: bool, title_size: f32 = 17, alph
 	art := rl.Rectangle{box.x + 8, box.y + 8, box.width - 16, box.height - 16 - TITLE_STRIP}
 	if hi do splash_focus_art = art
 	tint := fade_color(rl.WHITE, alpha)
+	img := art // the picture as drawn
 	if c.has_tex && c.contain {
 		rl.DrawRectangleRounded(art, roundness(art, RADIUS - 4), 6, fade_color(with_alpha(COL_SHADE, 70), alpha))
-		draw_texture_contain(c.tex, art, tint)
+		img = draw_texture_contain(c.tex, art, tint)
 	} else if c.has_tex {
 		draw_texture_cover(c.tex, art, tint)
 	} else {
 		rl.DrawRectangleRounded(art, roundness(art, RADIUS - 4), 6, fade_color(with_alpha(COL_TINT, 8), alpha))
 		draw_t_center(c.placeholder, art.x + art.width * 0.5, art.y + art.height * 0.5 - 8, 15, fade_color(COL_MUTED, alpha))
 	}
+	if c.ribbon do draw_platform_ribbon(c.platform, img, alpha, app.settings.platform_banner)
 	if c.disc != "" {
-		// disc number: a small dark chip in the top-left corner
+		// disc number: a small dark chip in the top-left corner (bottom-left under a top-left banner)
 		size: f32 = 11
 		tw := min(measure_t(c.disc, size), art.width * 0.5)
 		chip := rl.Rectangle{art.x + 6, art.y + 6, tw + 12, 19}
+		if c.ribbon && app.settings.platform_banner == .Top do chip.y = art.y + art.height - 6 - chip.height
 		rl.DrawRectangleRounded(chip, 1, 8, fade_color(rl.Color{16, 18, 24, 210}, alpha))
 		rl.DrawRectangleRoundedLinesEx(chip, 1, 8, 1, fade_color(with_alpha(COL_ACCENT, 200), alpha))
 		draw_t_fit(c.disc, chip.x + 6, chip.y + 4, tw, size, fade_color(COL_TEXT, alpha), false)
@@ -743,14 +753,14 @@ draw_main :: proc(w, h: f32) {
 		g.last_rect = r
 		if r.x > w || r.x + r.width < 0 do continue
 		card_mouse(.Main, i, r)
-		live: f32 = g.platform == .N3DS ? n3ds_banner_fade(g.rom_path) : 0
+		live: f32 = g.platform == .N3DS ? consoles.n3ds_banner_fade(g.rom_path) : 0
 		if live > 0 {
 			if i == sel do splash_focus_art = r // the banner replaces the card: no glass, art or border
 		} else {
 			draw_card(card_for(.Main, i), r, i == sel, 18, alpha)
 		}
 		// side cards' banners dim with distance instead of getting the shade box
-		if g.platform == .N3DS do n3ds_banner_draw(g.rom_path, r, alpha * (1 - 0.55 * k), vignette = f32(app.settings.banner_backdrop) / BANNER_BACKDROP_MAX, hot = i == sel || mouse_over(r))
+		if g.platform == .N3DS do consoles.n3ds_banner_draw(g.rom_path, r, alpha * (1 - 0.55 * k), vignette = f32(app.settings.banner_backdrop) / BANNER_BACKDROP_MAX, hot = i == sel || mouse_over(r))
 		if k > 0.02 && live == 0 do rl.DrawRectangleRounded(r, roundness(r, RADIUS), 8, with_alpha(COL_SHADE, u8(110 * k * alpha)))
 	}
 
@@ -853,13 +863,13 @@ draw_main_grid :: proc(cols: int, w, area_top, area_h: f32) {
 			if r.y + r.height < area_top - 12 || r.y > area_top + area_h do continue
 			if mouse_over(r) do hit = true
 			card_mouse(.Main, i, r)
-			live: f32 = g.platform == .N3DS ? n3ds_banner_fade(g.rom_path) : 0
+			live: f32 = g.platform == .N3DS ? consoles.n3ds_banner_fade(g.rom_path) : 0
 			if live > 0 {
 				if i == sel do splash_focus_art = r // the banner replaces the card: no glass, art or border
 			} else {
 				draw_card(card_for(.Main, i), r, i == sel, cw < 200 ? 15 : 18, alpha)
 			}
-			if g.platform == .N3DS do n3ds_banner_draw(g.rom_path, r, alpha, vignette = f32(app.settings.banner_backdrop) / BANNER_BACKDROP_MAX, hot = i == sel || mouse_over(r))
+			if g.platform == .N3DS do consoles.n3ds_banner_draw(g.rom_path, r, alpha, vignette = f32(app.settings.banner_backdrop) / BANNER_BACKDROP_MAX, hot = i == sel || mouse_over(r))
 		}
 	}
 	pop_clip()
@@ -924,18 +934,39 @@ grid_layout :: proc(s: Screen) -> Grid_Layout {
 
 draw_grid_page :: proc(s: Screen, heading, empty: string, w, h: f32) {
 	top := f32(HEADER_H + 28)
+	// GAMES: the platform rail on the left, the grid over its filtered view (games_rail.odin)
+	lib := s == .Library && len(app.library_games) > 0
+	view: []int
 	n := grid_count(s)
-	if s == .Apps do draw_apps_tabs(top)
-	else do draw_heading(heading, n, top)
+	if lib {
+		view = lib_view()
+		n = len(view)
+	}
+	if s == .Apps {
+		draw_apps_tabs(top)
+	} else if lib && lib_rail.filtered {
+		draw_heading(fmt.tprintf("%s  ·  %s", heading, ascii_upper(platform_name(lib_rail.platform), context.temp_allocator)), n, top)
+	} else {
+		draw_heading(heading, n, top)
+	}
 	grid_top := top + 36
 	bottom := h - FOOTER_H - 20
-	left_w := math.round(w * 0.6)
-	area := rl.Rectangle{PAD, grid_top, left_w - PAD - 16, bottom - grid_top}
+	// the rail takes its room from the info panel; widened, it pushes the grid over by more
+	rail := rl.Rectangle{PAD, grid_top, LIB_RAIL_W, bottom - grid_top}
+	push: f32
+	if lib {
+		lib_rail_update(rail)
+		push = lib_rail_extra()
+	}
+	left_w := math.round(w * (lib ? 0.64 : 0.6) + push)
+	gx := lib ? PAD + LIB_RAIL_W + 18 + push : PAD
+	area := rl.Rectangle{gx, grid_top, left_w - gx - 16, bottom - grid_top}
 
 	detail := rl.Rectangle{left_w + 8, grid_top, w - left_w - 8 - PAD, area.height}
 	if n == 0 {
-		draw_t(empty, PAD, grid_top + 8, 18, COL_MUTED)
+		draw_t(empty, gx, grid_top + 8, 18, COL_MUTED)
 		draw_panel(detail, false)
+		if lib do draw_lib_rail(rail)
 		return
 	}
 
@@ -944,7 +975,7 @@ draw_grid_page :: proc(s: Screen, heading, empty: string, w, h: f32) {
 	cell_w := (area.width - gap * f32(lay.cols - 1)) / f32(lay.cols)
 	cell_h := cell_w * lay.aspect + TITLE_STRIP + 16
 	row_h := cell_h + gap
-	sel := clamp(grid_selection(s)^, 0, n - 1)
+	sel := lib ? lib_view_pos(view) : clamp(grid_selection(s)^, 0, n - 1)
 
 	// keep the focused row in view
 	row_y := f32(sel / lay.cols) * row_h
@@ -954,21 +985,23 @@ draw_grid_page :: proc(s: Screen, heading, empty: string, w, h: f32) {
 	app.scroll[s] = smooth_to(app.scroll[s], max(target, 0), 14)
 
 	// room above the first row for the lifted focus card and its ring
-	push_clip({0, area.y - 12, left_w, area.height + 12})
-	for i in 0 ..< n {
+	push_clip({gx - 12, area.y - 12, left_w - gx + 12, area.height + 12})
+	for vi in 0 ..< n {
+		i := lib ? view[vi] : vi
 		r := rl.Rectangle{
-			area.x + f32(i % lay.cols) * (cell_w + gap),
-			area.y + f32(i / lay.cols) * row_h - app.scroll[s],
+			area.x + f32(vi % lay.cols) * (cell_w + gap),
+			area.y + f32(vi / lay.cols) * row_h - app.scroll[s],
 			cell_w,
 			cell_h,
 		}
 		if r.y + r.height < area.y - 12 || r.y > area.y + area.height do continue
 		card_mouse(s, i, r)
-		draw_card(card_for(s, i), r, i == sel)
+		draw_card(card_for(s, i), r, vi == sel)
 	}
 	pop_clip()
 
-	draw_detail(s, sel, detail)
+	draw_detail(s, lib ? view[sel] : sel, detail)
+	if lib do draw_lib_rail(rail)
 }
 
 // Right-hand info panel.
@@ -992,12 +1025,18 @@ draw_detail :: proc(s: Screen, i: int, r: rl.Rectangle) {
 		if g.platform == .N3DS && g.rom_path != "" {
 			// the 3DS banner, live; the icon tile until it's loaded
 			br := rl.Rectangle{x, y, iw, math.round(iw * 0.6)}
-			if !n3ds_banner_draw(g.rom_path, br) && g.has_box do draw_texture_cover(g.box, br, rl.WHITE)
+			if !consoles.n3ds_banner_draw(g.rom_path, br, radius = RADIUS - 4) && g.has_box do draw_texture_cover(g.box, br, rl.WHITE)
 			y += br.height + 20
 		} else if g.has_logo do y += draw_texture_fit(g.logo, x, y, iw, 96) + 20
 		draw_t_fit(g.title, x, y, iw, 30, COL_TEXT, true)
 		y += 42
-		if g.tags != "" {
+		if g.bios_dir == "" {
+			tw := platform_tile_w(g.platform, 30)
+			draw_platform_tile(g.platform, {x, y - 2, tw, 30})
+			draw_t_fit(platform_name(g.platform), x + tw + 12, y + 4, iw - tw - 12, 17, COL_TEXT, false)
+			y += 42
+		}
+		if g.tags != "" && !eq_fold(g.tags, platform_name(g.platform)) { // installs write tags = the platform name
 			draw_t_fit(g.tags, x, y, iw, 16, COL_ACCENT, false)
 			y += 34
 		}
@@ -1060,6 +1099,7 @@ SETTINGS_LABELS := [Settings_Row]string {
 	.Xbox_Button = "Xbox button opens",
 	.Ignored_Drives = "Ignored drives",
 	.Visible_Tabs = "Visible Tabs",
+	.Platform_Banner = "Platform banner",
 	.Emulation   = "Emulation",
 	.Save_States = "Save states",
 	.Launch_Mode = "Launch mode",
@@ -1122,6 +1162,7 @@ Menu_Icon :: enum u8 {
 	Image,
 	Disc,
 	Check,
+	Pointer,  // mouse arrow (virtual cursor)
 }
 
 // raylib culls clockwise triangles: wind them the way it wants.
@@ -1256,6 +1297,10 @@ draw_menu_icon :: proc(icon: Menu_Icon, c: rl.Vector2, r: f32, col: rl.Color) {
 	case .Check:
 		line(c, r, -0.8, 0.05, -0.25, 0.6, th * 1.2, col)
 		line(c, r, -0.25, 0.6, 0.8, -0.6, th * 1.2, col)
+	case .Pointer:
+		// arrow head pointing up-left, with its tail
+		icon_tri(p(c, r, -0.6, -0.95), p(c, r, -0.6, 0.55), p(c, r, 0.55, 0.2), col)
+		line(c, r, -0.05, 0.3, 0.4, 0.95, th * 1.3, col)
 	}
 }
 
@@ -1366,6 +1411,7 @@ eat_input :: proc() {
 input_poll :: proc() {
 	eat_input()
 	input.mouse_eaten = false
+	vcursor_update() // while it's on, the pad is the mouse (vcursor.odin): Saber's menus skip it below
 
 	if rl.GetMouseDelta() != {} || rl.IsMouseButtonPressed(.LEFT) do input.using_pad = false
 
@@ -1374,7 +1420,7 @@ input_poll :: proc() {
 	dx, dy: f32
 	ax, ay: f32
 	for p in 0 ..< i32(MAX_PADS) {
-		if !rl.IsGamepadAvailable(p) do continue
+		if vcursor.on || !rl.IsGamepadAvailable(p) do continue
 		if rl.IsGamepadButtonDown(p, .LEFT_FACE_LEFT) { dx -= 1 }
 		if rl.IsGamepadButtonDown(p, .LEFT_FACE_RIGHT) { dx += 1 }
 		if rl.IsGamepadButtonDown(p, .LEFT_FACE_UP) { dy -= 1 }

@@ -110,7 +110,7 @@ a pad an on-screen keyboard opens (A types, X deletes, Y space, B done).
 
 **Lists and grids** are virtual: `row_fn(i, rect, st)` / `tile_fn(i, rect, st)` is only called for
 the visible items. Return a string or `{text, sub, count, checked, color}` (row) /
-`{title, sub, image, fit, badge, progress}` (tile) for the default look, or draw the item yourself
+`{title, sub, image, fit, badge, count, progress}` (tile; `count` = a small number bubble top left) for the default look, or draw the item yourself
 and return nothing. `st` = `{index, selected, focused, hovered, t}`. `opts.sel` jumps to an item when
 it changes.
 

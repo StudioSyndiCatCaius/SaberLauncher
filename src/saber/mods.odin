@@ -2,6 +2,7 @@ package saber
 
 import "base:runtime"
 import "core:c"
+import "core:encoding/json"
 import "core:fmt"
 import "core:os"
 import "core:path/filepath"
@@ -10,6 +11,8 @@ import "core:strings"
 import "core:time"
 import rl "vendor:raylib"
 import "vendor:raylib/rlgl"
+import "consoles"
+import "platforms"
 
 // Game mods: Lua scripts that run alongside an emulated game (any libretro core).
 //
@@ -152,7 +155,7 @@ mods_in_folder :: proc(dir: string, files := false) -> []os.File_Info {
 mods_count :: proc(g: ^Game) -> (on, total: int) {
 	for gdir in mods_game_folders(g) {
 		off, _ := mods_state_load(mods_state_path(g, gdir))
-		for mf in mods_in_folder(gdir, platform_external(g.platform)) {
+		for mf in mods_in_folder(gdir, mods_file_platform(g.platform)) {
 			total += 1
 			if !mods_name_in(off[:], mf.name) do on += 1
 		}
@@ -716,7 +719,7 @@ game_image_open :: proc() -> bool {
 	case has_ext(path, ".cue"):
 		data, err := os.read_entire_file(path, context.temp_allocator)
 		if err != nil do return false
-		files := cue_file_names(string(data))
+		files := consoles.cue_file_names(string(data))
 		if len(files) == 0 do return false
 		it := string(data)
 		for line in strings.split_lines_iterator(&it) {
@@ -866,7 +869,7 @@ lua_mod_disc_read :: proc "c" (L: ^lua_State) -> c.int {
 		d, err := os.read_entire_file(tjoin({game_image.root, win}), context.temp_allocator)
 		data, ok = d, err == nil
 	} else {
-		data, ok = iso_find_file(game_image_read, &game_image, path, 64 * 1024 * 1024, context.temp_allocator)
+		data, ok = consoles.iso_find_file(game_image_read, &game_image, path, 64 * 1024 * 1024, context.temp_allocator)
 	}
 	if !ok do return lua_fail(L, fmt.tprintf("Disc_Read: %s not found", path))
 	lua_pushlstring(L, raw_data(data), c.size_t(len(data)))
@@ -924,6 +927,148 @@ lua_mod_game_rect :: proc "c" (L: ^lua_State) -> c.int {
 	if !ok do return 0
 	for v in ([]f32{dst.x, dst.y, dst.width, dst.height, abs(src.width), abs(src.height)}) do lua_pushnumber(L, f64(v))
 	return 6
+}
+
+// ======== mods_wii ========
+
+// Wii mods: Riivolution patches, applied by Dolphin's libretro core when the game boots.
+//
+//   APP/mods/wii/<Game>/gameids.txt              the game's disc IDs (RMCE01, RMCP01...: 6 characters)
+//   APP/mods/wii/<Game>/<Mod>/riivolution/*.xml   a Riivolution patch. <Mod>/ is its SD card root, so
+//                                                the XML's external paths ("/mkwsp/...") are read from
+//                                                inside the mod folder (also: *.xml right in <Mod>/)
+//   APP/mods/wii/<Game>/<Mod>/textures/          a Dolphin texture pack (also GameCube: see below)
+//   APP/mods/wii/<Game>/<Mod>/mod.ini            optional: name, author, description... and
+//                                                `choice=<option name or id>=<n>` (0 = off)
+//
+// File mods like Switch's (mods_file_platform): every sub-folder is a mod and the Mods menu turns
+// them on / off. When a Wii game starts with mods on, wii_mods_boot writes a Dolphin game mod
+// descriptor (APP/savedata/mods/wii/<id>.json: base-file = the game image, one riivolution patch per
+// XML with root = its mod folder) and the core boots that instead of the image. Dolphin builds the
+// patched disc in memory (file replacements, memory patches): nothing is copied or changed on disk,
+// and the game keeps its own ID, so saves / states are shared with the unmodded game.
+//
+// Riivolution options are off unless chosen, so every option of every XML gets a choice: mod.ini's
+// `choice=` first, else the XML's own default="n", else its first choice.
+
+// Riivolution XML parsing and the descriptor format are in consoles/wii.odin.
+
+// Platforms whose mods are files handed to the emulator (no mod.lua needed): external emulators
+// (Switch -> Eden), Wii (Riivolution + texture packs -> Dolphin core) and GameCube (texture packs).
+mods_file_platform :: proc(p: Retro_Platform) -> bool {
+	return platform_external(p) || p == .WII || p == .GC
+}
+
+// mod.ini's `choice=<option>=<n>` lines: option name / id -> choice (temp).
+wii_mod_choices :: proc(dir: string) -> map[string]int {
+	out := make(map[string]int, allocator = context.temp_allocator)
+	data, err := os.read_entire_file(tjoin({dir, "mod.ini"}), context.temp_allocator)
+	if err != nil do return out
+	it := string(data)
+	for k, v in ini_next(&it) {
+		if !eq_fold(k, "choice") do continue
+		eq := strings.last_index_byte(v, '=')
+		if eq < 0 do continue
+		n, ok := strconv.parse_int(strings.trim_space(v[eq + 1:]))
+		if !ok do continue
+		out[ascii_lower(strings.trim_space(v[:eq]), context.temp_allocator)] = n
+	}
+	return out
+}
+
+// The path the Dolphin core should boot for g (temp): a game mod descriptor when g has Riivolution
+// mods switched on, else "" (boot the image itself).
+wii_mods_boot :: proc(g: ^Game) -> string {
+	if g.platform != .WII || g.rom_path == "" do return ""
+	patches := make([dynamic]consoles.Dolphin_Mod_Patch, context.temp_allocator)
+	names := make([dynamic]string, context.temp_allocator)
+	for gdir in mods_game_folders(g) {
+		off, _ := mods_state_load(mods_state_path(g, gdir))
+		for mf in mods_in_folder(gdir, true) {
+			if mods_name_in(off[:], mf.name) do continue
+			xmls := consoles.wii_mod_xmls(mf.fullpath)
+			if len(xmls) == 0 do continue
+			picks := wii_mod_choices(mf.fullpath)
+			for x in xmls {
+				data, err := os.read_entire_file(x, context.temp_allocator)
+				if err != nil || !strings.contains(string(data), "wiidisc") do continue // not a Riivolution patch
+				opts := make([dynamic]consoles.Dolphin_Mod_Option, context.temp_allocator)
+				for o in consoles.riiv_options(string(data)) {
+					if o.choices == 0 do continue
+					choice := o.default_choice > 0 ? o.default_choice : 1
+					if n, ok := picks[ascii_lower(o.name, context.temp_allocator)]; ok {
+						choice = n
+					} else if n2, ok2 := picks[ascii_lower(o.id, context.temp_allocator)]; ok2 && o.id != "" {
+						choice = n2
+					}
+					append(&opts, consoles.Dolphin_Mod_Option{section_name = o.section, option_id = o.id, option_name = o.name, choice = clamp(choice, 0, o.choices)})
+				}
+				append(&patches, consoles.Dolphin_Mod_Patch{xml = consoles.wii_abs(x), root = consoles.wii_abs(mf.fullpath), options = opts[:]})
+			}
+			append(&names, mf.name)
+		}
+	}
+	if len(patches) == 0 do return ""
+	id := g.disc_serial != "" ? g.disc_serial : filepath.stem(g.rom_path)
+	desc := consoles.Dolphin_Mod_Descriptor {
+		type         = "dolphin-game-mod-descriptor",
+		version      = 1,
+		base_file    = consoles.wii_abs(g.rom_path),
+		display_name = strings.concatenate({g.title, " + ", strings.join(names[:], ", ", context.temp_allocator)}, context.temp_allocator),
+		riivolution  = {patches = patches[:]},
+	}
+	text, merr := json.marshal(desc, {pretty = true, use_spaces = true, spaces = 2}, context.temp_allocator)
+	if merr != nil do return ""
+	path := tjoin({app.exe_dir, "savedata", "mods", "wii", strings.concatenate({id, ".json"}, context.temp_allocator)})
+	_ = os.make_directory_all(filepath.dir(path))
+	if os.write_entire_file(path, text) != nil {
+		set_status("Couldn't write the Wii mods file, starting without mods")
+		return ""
+	}
+	return path
+}
+
+// ---------------------------------------------------------------------------
+// Dolphin texture packs (Wii and GameCube): a mod's textures/ folder (tex1_*.png / .dds, any layout
+// inside) is linked into the core's User/Load/Textures/<game id>/ as "Saber - <mod>" when the game
+// starts (an NTFS junction, nothing copied), and the core's custom textures option is turned on.
+// Links of mods switched off are taken away; folders put there by hand are never touched.
+
+WII_TEX_LINK_PREFIX :: "Saber - "
+
+// Links the "on" texture mods of g, unlinks the others. true = some texture mod is on.
+dolphin_texture_mods :: proc(g: ^Game) -> bool {
+	if (g.platform != .WII && g.platform != .GC) || g.disc_serial == "" do return false
+	want := make(map[string]string, allocator = context.temp_allocator) // link name -> textures folder
+	for gdir in mods_game_folders(g) {
+		off, _ := mods_state_load(mods_state_path(g, gdir))
+		for mf in mods_in_folder(gdir, true) {
+			tex := tjoin({mf.fullpath, "textures"})
+			if mods_name_in(off[:], mf.name) || !os.is_dir(tex) do continue
+			want[strings.concatenate({WII_TEX_LINK_PREFIX, mf.name}, context.temp_allocator)] = consoles.wii_abs_native(tex)
+		}
+	}
+	root := retro_dir("saves", RETRO_PLATFORM_DIR[g.platform], "User", "Load", "Textures", g.disc_serial)
+	have := make(map[string]bool, allocator = context.temp_allocator) // our links already right
+	if entries, ok := list_dir(root); ok {
+		for e in entries {
+			if !strings.has_prefix(e.name, WII_TEX_LINK_PREFIX) do continue
+			target, is_link := platforms.dir_link_target(e.fullpath)
+			if !is_link do continue // a real folder: someone's own, leave it
+			if t, ok2 := want[e.name]; ok2 && eq_fold(strings.trim_right(target, "\\"), strings.trim_right(t, "\\")) {
+				have[e.name] = true
+				continue
+			}
+			platforms.dir_unlink(e.fullpath)
+		}
+	}
+	if len(want) == 0 do return false
+	_ = os.make_directory_all(root)
+	for name, target in want {
+		if have[name] do continue
+		if !platforms.dir_link(tjoin({root, name}), target) do set_status("Couldn't link the textures of %s", name[len(WII_TEX_LINK_PREFIX):])
+	}
+	return true
 }
 
 // ======== mods_menu ========
@@ -1079,6 +1224,7 @@ mod_entry_load :: proc(fi: int, plat: string, game_dir: string, mf: os.File_Info
 	}
 	if strings.builder_len(desc) == 0 do mod_lua_header(tjoin({mf.fullpath, "mod.lua"}), &desc)
 	if strings.builder_len(desc) == 0 do mod_files_summary(mf.fullpath, &desc)
+	if strings.builder_len(desc) == 0 do consoles.wii_mod_summary(mf.fullpath, &desc)
 	e := Mod_Entry {
 		folder  = fi,
 		name    = strings.clone(mf.name),
@@ -1177,7 +1323,7 @@ mods_menu_open :: proc(g: ^Game, from_menu := true) {
 		path := mods_state_path(g, gdir)
 		off, preset := mods_state_load(path)
 		append(&mods_menu.folders, Mod_Folder{dir = strings.clone(gdir), state = strings.clone(path), preset = strings.clone(preset)})
-		for mf in mods_in_folder(gdir, platform_external(g.platform)) do append(&mods_menu.list, mod_entry_load(fi, plat, gdir, mf, mods_name_in(off[:], mf.name)))
+		for mf in mods_in_folder(gdir, mods_file_platform(g.platform)) do append(&mods_menu.list, mod_entry_load(fi, plat, gdir, mf, mods_name_in(off[:], mf.name)))
 		mods_presets_load(fi, gdir)
 	}
 	mods_menu.open = true

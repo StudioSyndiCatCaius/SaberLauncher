@@ -798,7 +798,7 @@ local function draw_row(r, res, st)
 	if st.selected and st.focused and S.outline > 0 then outline(r, S.accent, S.outline, S.radius * 0.7) end
 end
 
--- the default look of a grid tile: tile_fn returned {title, sub, image, fit, badge, progress}
+-- the default look of a grid tile: tile_fn returned {title, sub, image, fit, badge, count, progress}
 local function draw_tile(r, t, st)
 	local S = G.S
 	local lift = (st.selected and st.focused) and 6 * st.t or 0
@@ -815,6 +815,13 @@ local function draw_tile(r, t, st)
 		local pill = { x = art.x + art.w - bw - 8, y = art.y + 8, w = bw, h = 24 }
 		rect(pill, alpha(S.accent, 235), 12)
 		text_in(t.badge, Gui_Inset(pill, 8, 0), 13, S.on_accent, "center")
+	end
+	if t.count and t.count ~= "" then -- a small number bubble, top left
+		local s = tostring(t.count)
+		local bw = math.max(28, Text_Width(s, 13) + 14)
+		local bub = { x = art.x + 8, y = art.y + 8, w = bw, h = 28 }
+		rect(bub, { 0, 0, 0, 185 }, 14)
+		text_in(s, bub, 13, S.text, "center")
 	end
 	if t.progress then
 		Gui_Progress({ x = art.x + 10, y = art.y + art.h - 22, w = art.w - 20, h = 10 }, t.progress)
@@ -928,7 +935,7 @@ function Gui_List(id, r, count, row_h, row_fn, o)
 end
 
 -- picked, sel, st = Gui_Grid(id, r, count, {cols = 4, aspect = 0.75 | cell_h, gap, sel, nav}, tile_fn)
--- tile_fn(i, rect, st) draws tile i itself or returns {title, sub, image, fit, badge, progress}.
+-- tile_fn(i, rect, st) draws tile i itself or returns {title, sub, image, fit, badge, count, progress}.
 function Gui_Grid(id, r, count, o, tile_fn)
 	r, o = R(r), o or {}
 	local cols = math.max(1, o.cols or 4)
