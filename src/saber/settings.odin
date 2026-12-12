@@ -1,6 +1,7 @@
 package saber
 
 import "core:fmt"
+import "core:math"
 import "core:math/rand"
 import "core:os"
 import "core:path/filepath"
@@ -526,81 +527,342 @@ autochange_update :: proc() {
 }
 
 // ===========================================================================
-// Settings tab: rows, input, drawing
+// Settings tab: sections, rows, input, drawing
 // ===========================================================================
 
+// The left rail's groups; every row belongs to one (settings_section_of).
+Settings_Section :: enum {
+	Appearance,
+	Home,
+	Sound,
+	Games,
+	System,
+}
+
+SETTINGS_SECTION_NAMES := [Settings_Section]string {
+	.Appearance = "Appearance",
+	.Home       = "Home & Tabs",
+	.Sound      = "Sound",
+	.Games      = "Games",
+	.System     = "System",
+}
+
+SETTINGS_SECTION_ICONS := [Settings_Section]Menu_Icon {
+	.Appearance = .Image,
+	.Home       = .Home,
+	.Sound      = .Speaker,
+	.Games      = .Gamepad,
+	.System     = .Settings,
+}
+
+// In display order: a section's rows follow each other (see settings_section_of).
+// app.settings_focus holds one of these (as an int), so menus opened from a row can point back at it.
 Settings_Row :: enum {
+	// Appearance
 	Ui_Theme,
 	Ui_Shaders,
-	Wallpaper,
-	Wallpaper_Auto,
-	Music,
-	Music_Auto,
-	Volume,
-	Wallpaper_Opacity,
+	Shader_Options,
 	Font,
-	Online_Mode,
-	Xbox_Button,
-	Ignored_Drives,
+	Wallpaper,
+	Wallpaper_Opacity,
+	Wallpaper_Auto,
+	// Home & Tabs
 	Visible_Tabs,
+	Home_Per_Row,
+	Banner_Backdrop,
 	Platform_Banner,
+	// Sound
+	Music,
+	Volume,
+	Music_Auto,
+	// Games
 	Emulation,
 	Save_States,
-	Launch_Mode,
+	Ignored_Drives,
+	Xbox_Button,
+	// System
+	Online_Mode,
 	Updates,
+	Launch_Mode,
+	Startup_Programs,
 	Desktop,
 	Restart,
 }
 
-SETTINGS_ROWS :: len(Settings_Row)
-
-handle_settings_input :: proc() {
-	nav_list(&app.settings_focus, SETTINGS_ROWS)
-	step := input.left ? -1 : input.right ? 1 : 0
-	if step != 0 || input.confirm do settings_change(Settings_Row(app.settings_focus), step)
+settings_section_of :: proc(row: Settings_Row) -> Settings_Section {
+	switch {
+	case row <= .Wallpaper_Auto:  return .Appearance
+	case row <= .Platform_Banner: return .Home
+	case row <= .Music_Auto:      return .Sound
+	case row <= .Xbox_Button:     return .Games
+	}
+	return .System
 }
 
-// A settings row stepped left / right (step -1 / 1), or activated with A or a click (step 0).
-settings_change :: proc(row: Settings_Row, step: int) {
-	fwd := step == 0 ? 1 : step
-	switch row {
-	case .Ui_Theme:    cycle_ui_theme(fwd)
-	case .Ui_Shaders:  cycle_ui_shaders(fwd)
-	case .Wallpaper:
-		if step == 0 do bkg_picker_open()
-		else do cycle_bkg(step)
-	case .Music:       cycle_bgm(fwd)
-	case .Wallpaper_Auto, .Music_Auto:
-		st := row == .Wallpaper_Auto ? &app.settings.bkg_auto : &app.settings.bgm_auto
-		auto_set_mode(st, Auto_Change(cycle(int(st.mode), fwd, len(Auto_Change))))
+// How a row is shown and what A / Left / Right do on it.
+Settings_Kind :: enum {
+	Choice, // a value from a list: Left / Right step, A opens the picker
+	Slider, // 0..100%: Left / Right step 5%
+	Toggle, // on / off switch
+	Open,   // opens a menu (chevron)
+	Action, // runs something (A glyph)
+}
+
+settings_kind :: proc(row: Settings_Row) -> Settings_Kind {
+	#partial switch row {
+	case .Volume, .Wallpaper_Opacity:            return .Slider
+	case .Online_Mode, .Startup_Programs:        return .Toggle
+	case .Visible_Tabs, .Emulation, .Ignored_Drives, .Shader_Options: return .Open
+	case .Updates, .Desktop, .Restart:           return .Action
+	}
+	return .Choice
+}
+
+// The rows shown right now, in order (temp-allocated). Sign-in programs only matter as the shell.
+settings_rows :: proc() -> []Settings_Row {
+	rows := make([dynamic]Settings_Row, 0, len(Settings_Row), context.temp_allocator)
+	for row in Settings_Row {
+		if row == .Startup_Programs && app.settings.launch_mode != .Shell do continue
+		if row == .Shader_Options && len(fx_main().opts) == 0 do continue // the theme offers none
+		append(&rows, row)
+	}
+	return rows[:]
+}
+
+settings_row_index :: proc(rows: []Settings_Row, row: Settings_Row) -> int {
+	for r, i in rows do if r == row do return i
+	return 0
+}
+
+// The focused row; a hidden or out-of-range focus moves to the nearest shown row before it.
+settings_focused :: proc(rows: []Settings_Row) -> Settings_Row {
+	f := Settings_Row(clamp(app.settings_focus, 0, len(Settings_Row) - 1))
+	best := rows[0]
+	for r in rows {
+		if r > f do break
+		best = r
+	}
+	app.settings_focus = int(best)
+	return best
+}
+
+// Focus the first row of a section (the rail, Y).
+settings_jump :: proc(sec: Settings_Section, rows: []Settings_Row) {
+	for r in rows {
+		if settings_section_of(r) != sec do continue
+		app.settings_focus = int(r)
 		sfx_click()
-	case .Font:        cycle_font(fwd)
+		return
+	}
+}
+
+settings_on_rail :: proc() -> bool {
+	return sui.rail
+}
+
+// The pad moves to the section rail (B / Left from the rows); B again goes Home.
+settings_rail_enter :: proc() {
+	sui.rail = true
+	sfx_back()
+}
+
+// Leaving the tab: close the picker (undoing a theme preview), back on the rows.
+settings_tab_reset :: proc() {
+	settings_pick_dismiss()
+	sui.rail = false
+	fxm.open = false
+}
+
+handle_settings_input :: proc() {
+	rows := settings_rows()
+	focus := settings_focused(rows)
+	if sui.rail {
+		// on the rail: Up / Down pick a section (the list follows), Right / A go into its rows
+		sec := int(settings_section_of(focus))
+		if input.up != input.down {
+			settings_jump(Settings_Section(cycle(sec, input.up ? -1 : 1, len(Settings_Section))), rows)
+		} else if input.extra {
+			settings_jump(Settings_Section(cycle(sec, 1, len(Settings_Section))), rows)
+		} else if input.right || input.confirm {
+			sui.rail = false
+			sfx_click()
+		}
+		return
+	}
+	if input.left && !input.right {
+		if k := settings_kind(focus); k == .Open || k == .Action { // nothing to step: Left goes to the rail
+			settings_rail_enter()
+			return
+		}
+	}
+	if input.up != input.down {
+		i := cycle(settings_row_index(rows, focus), input.up ? -1 : 1, len(rows))
+		app.settings_focus = int(rows[i])
+		sfx_click()
+		return
+	}
+	if input.extra {
+		settings_jump(Settings_Section(cycle(int(settings_section_of(focus)), 1, len(Settings_Section))), rows)
+		return
+	}
+	step := input.left ? -1 : input.right ? 1 : 0
+	if step != 0 || input.confirm do settings_change(focus, step)
+}
+
+// ---------------------------------------------------------------------------
+// Values
+
+// A Choice row's values: how many, and which one is in use.
+settings_choice_count :: proc(row: Settings_Row) -> (n, cur: int) {
+	#partial switch row {
+	case .Ui_Theme:
+		return len(UI_THEMES), index_of_ui_theme(app.settings.ui_theme)
+	case .Ui_Shaders:
+		names := ui_fx_themes()
+		for name, i in names do if eq_fold(name, ui_fx_theme_name()) do cur = i
+		return len(names), cur
+	case .Font:            return len(font_choices), max(index_of_font(app.settings.font), 0)
+	case .Wallpaper:       return len(theme.bkg_files), index_of_name(theme.bkg_files[:], app.settings.bkg)
+	case .Wallpaper_Auto:  return len(Auto_Change), int(app.settings.bkg_auto.mode)
+	case .Music:           return len(theme.bgm_files), index_of_name(theme.bgm_files[:], app.settings.bgm)
+	case .Music_Auto:      return len(Auto_Change), int(app.settings.bgm_auto.mode)
+	case .Home_Per_Row:    return HOME_PER_ROW_STOPS, home_per_row_stop()
+	case .Banner_Backdrop: return BANNER_BACKDROP_MAX + 1, clamp(app.settings.banner_backdrop, 0, BANNER_BACKDROP_MAX)
+	case .Platform_Banner: return len(Platform_Banner), int(app.settings.platform_banner)
+	case .Save_States:     return len(Save_Mode), int(app.settings.save_mode)
+	case .Launch_Mode:     return len(Launch_Mode), int(app.settings.launch_mode)
+	case .Xbox_Button:     return 2, app.settings.guide_gamebar ? 1 : 0
+	}
+	return 0, 0
+}
+
+LAUNCH_MODE_SHORT := [Launch_Mode]string {
+	.Standalone = "You start Saber; sign-in goes to the desktop",
+	.Autorun    = "Opens after sign-in, on top of the desktop",
+	.Shell      = "Replaces the desktop: boots straight into Saber",
+}
+
+XBOX_BUTTON_NAMES := [2]string{"Saber", "Game Bar"}
+XBOX_BUTTON_SHORT := [2]string{"Only opens Saber's menu", "Windows opens Game Bar too"}
+
+// Value i of a Choice row, and a one-line description ("" = none).
+settings_choice :: proc(row: Settings_Row, i: int) -> (name, sub: string) {
+	#partial switch row {
+	case .Ui_Theme:        return UI_THEMES[i].name, ""
+	case .Ui_Shaders:
+		name := ui_fx_themes()[i]
+		return name, fx_theme_desc(name)
+	case .Font:            return font_choices[i].name, ""
+	case .Wallpaper:       return filepath.stem(theme.bkg_files[i]), ""
+	case .Music:           return filepath.stem(theme.bgm_files[i]), ""
+	case .Wallpaper_Auto, .Music_Auto: return AUTO_CHANGE_NAMES[Auto_Change(i)], ""
+	case .Home_Per_Row:
+		if i == HOME_PER_ROW_STOPS - 1 do return "Unlimited", "One long carousel row"
+		return fmt.tprintf("%d", HOME_PER_ROW_MIN + i), ""
+	case .Banner_Backdrop: return BANNER_BACKDROP_LABELS[i], ""
+	case .Platform_Banner: return PLATFORM_BANNER_NAMES[Platform_Banner(i)], ""
+	case .Save_States:     return SAVE_MODE_NAMES[Save_Mode(i)], SAVE_MODE_SHORT[Save_Mode(i)]
+	case .Launch_Mode:     return LAUNCH_MODE_NAMES[Launch_Mode(i)], LAUNCH_MODE_SHORT[Launch_Mode(i)]
+	case .Xbox_Button:     return XBOX_BUTTON_NAMES[i], XBOX_BUTTON_SHORT[i]
+	}
+	return "", ""
+}
+
+// What a Choice row shows as its value.
+settings_choice_value :: proc(row: Settings_Row) -> string {
+	n, cur := settings_choice_count(row)
+	if row == .Font do return ui_font_name // what actually loaded
+	if n == 0 do return "None"
+	name, _ := settings_choice(row, cur)
+	return name
+}
+
+// Puts a Choice row on value i (applies and saves).
+settings_set :: proc(row: Settings_Row, i: int) {
+	n, cur := settings_choice_count(row)
+	if n == 0 do return
+	i := clamp(i, 0, n - 1)
+	if i == cur do return
+	d := i - cur // the cycle_* helpers step by a delta: cycle(cur, d, n) == i
+	#partial switch row {
+	case .Ui_Theme:   cycle_ui_theme(d)
+	case .Ui_Shaders: cycle_ui_shaders(d)
+	case .Font:       cycle_font(d)
+	case .Wallpaper:
+		cycle_bkg(d)
+		sfx_click()
+	case .Music:
+		cycle_bgm(d)
+		sfx_click()
+	case .Wallpaper_Auto, .Music_Auto:
+		auto_set_mode(row == .Wallpaper_Auto ? &app.settings.bkg_auto : &app.settings.bgm_auto, Auto_Change(i))
+		sfx_click()
+	case .Home_Per_Row:    home_per_row_set_stop(i)
+	case .Banner_Backdrop: banner_backdrop_set(i)
 	case .Platform_Banner:
-		app.settings.platform_banner = Platform_Banner(cycle(int(app.settings.platform_banner), fwd, len(Platform_Banner)))
+		app.settings.platform_banner = Platform_Banner(i)
 		save_settings()
 		sfx_click()
-	case .Online_Mode: set_online_mode(!app.settings.online_mode)
+	case .Save_States:
+		app.settings.save_mode = Save_Mode(i)
+		save_settings()
+		sfx_click()
+	case .Launch_Mode: choose_launch_mode(Launch_Mode(i))
 	case .Xbox_Button:
-		app.settings.guide_gamebar = !app.settings.guide_gamebar
+		app.settings.guide_gamebar = i == 1
 		platforms.gamebar_guide_block(!app.settings.guide_gamebar)
 		save_settings()
 		sfx_click()
-	case .Volume:
+	}
+}
+
+settings_toggle_on :: proc(row: Settings_Row) -> bool {
+	#partial switch row {
+	case .Online_Mode:      return app.settings.online_mode
+	case .Startup_Programs: return app.settings.shell_startup
+	}
+	return false
+}
+
+// A row stepped left / right (step -1 / 1), or activated with A or a click (step 0).
+settings_change :: proc(row: Settings_Row, step: int) {
+	switch settings_kind(row) {
+	case .Choice:
+		if step == 0 {
+			if row == .Wallpaper do bkg_picker_open()
+			else do settings_pick_open(row)
+			return
+		}
+		if row == .Launch_Mode do return // rewrites sign-in settings: only from the picker, on purpose
+		n, cur := settings_choice_count(row)
+		if n <= 1 do return
+		// counts stop at their ends; lists of names wrap around
+		next := row == .Home_Per_Row || row == .Banner_Backdrop ? clamp(cur + step, 0, n - 1) : cycle(cur, step, n)
+		settings_set(row, next)
+	case .Slider:
 		if step == 0 do return
-		set_volume(app.settings.volume + f32(step) * 0.05)
+		if row == .Volume do set_volume(app.settings.volume + f32(step) * 0.05)
+		else do set_bkg_opacity(app.settings.bkg_opacity + f32(step) * 0.05)
 		sfx_click()
-	case .Wallpaper_Opacity:
-		if step == 0 do return
-		set_bkg_opacity(app.settings.bkg_opacity + f32(step) * 0.05)
-		sfx_click()
-	case .Ignored_Drives, .Visible_Tabs, .Emulation, .Save_States, .Launch_Mode, .Updates, .Desktop, .Restart:
-		if step != 0 do return // these only open / run something
+	case .Toggle:
+		on := settings_toggle_on(row)
+		want := step == 0 ? !on : step > 0
+		if want == on do return
+		#partial switch row {
+		case .Online_Mode: set_online_mode(want)
+		case .Startup_Programs:
+			app.settings.shell_startup = want
+			save_settings()
+			set_status(want ? "Sign-in programs will start with Saber from the next sign-in" : "Sign-in programs won't start from the next sign-in")
+			sfx_click()
+		}
+	case .Open, .Action:
+		if step != 0 do return
 		#partial switch row {
 		case .Ignored_Drives: drives_menu_open()
 		case .Visible_Tabs:   tabs_menu_open()
+		case .Shader_Options: fx_menu_open()
 		case .Emulation:      emu_open(false)
-		case .Save_States:    open_dropdown(.Save_Mode)
-		case .Launch_Mode:    open_dropdown()
 		case .Restart:        restart_saber()
 		case .Updates:
 			update_check_start()
@@ -630,65 +892,6 @@ set_volume :: proc(v: f32) {
 	save_settings()
 }
 
-// The Settings tab's dropdown lists (one open at a time).
-Dropdown_Kind :: enum {
-	Launch_Mode,
-	Save_Mode,
-}
-
-open_dropdown :: proc(kind := Dropdown_Kind.Launch_Mode) {
-	app.dropdown_open = true
-	app.dropdown_kind = kind
-	app.dropdown_t = 0
-	switch kind {
-	case .Launch_Mode:
-		app.dropdown_sel = int(app.settings.launch_mode)
-		app.settings_focus = int(Settings_Row.Launch_Mode)
-	case .Save_Mode:
-		app.dropdown_sel = int(app.settings.save_mode)
-		app.settings_focus = int(Settings_Row.Save_States)
-	}
-	sfx_click()
-}
-
-dropdown_count :: proc() -> int {
-	return app.dropdown_kind == .Save_Mode ? len(Save_Mode) : len(Launch_Mode)
-}
-
-dropdown_item :: proc(i: int) -> (name, help: string, current: bool) {
-	if app.dropdown_kind == .Save_Mode {
-		m := Save_Mode(i)
-		return SAVE_MODE_NAMES[m], SAVE_MODE_SHORT[m], m == app.settings.save_mode
-	}
-	m := Launch_Mode(i)
-	return LAUNCH_MODE_NAMES[m], platforms.LAUNCH_MODE_HELP[m], m == app.settings.launch_mode
-}
-
-dropdown_choose :: proc(i: int) {
-	if app.dropdown_kind == .Launch_Mode {
-		choose_launch_mode(Launch_Mode(i))
-		return
-	}
-	app.dropdown_open = false
-	if Save_Mode(i) == app.settings.save_mode {
-		sfx_back()
-		return
-	}
-	app.settings.save_mode = Save_Mode(i)
-	save_settings()
-	sfx_click()
-}
-
-handle_dropdown_input :: proc() {
-	nav_list(&app.dropdown_sel, dropdown_count())
-	if input.cancel || input.power {
-		app.dropdown_open = false
-		sfx_back()
-		return
-	}
-	if input.confirm do dropdown_choose(app.dropdown_sel)
-}
-
 choose_launch_mode :: proc(mode: Launch_Mode) {
 	app.dropdown_open = false
 	if mode == app.settings.launch_mode {
@@ -711,40 +914,218 @@ choose_launch_mode :: proc(mode: Launch_Mode) {
 	sfx_click()
 }
 
-// What the rows that open something show on their right.
-SETTINGS_ACTION_LABELS := #partial [Settings_Row]string {
-	.Ignored_Drives = "None",
-	.Visible_Tabs   = "All",
-	.Emulation      = "Open settings",
-	.Desktop        = "Open Explorer",
-	.Restart        = "Restart",
+settings_draw_hints :: proc(w, h: f32) {
+	if sui.rail {
+		draw_hints(w, h, []Hint{{"UP / DOWN", "Section"}, {"A", "Enter"}, {"B", "Home"}, {"LB / RB", "Menus"}, {"SELECT", "Power"}})
+	} else {
+		draw_hints(w, h, []Hint{settings_hint_a(), {"Y", "Next Section"}, {"B", "Sections"}, {"LB / RB", "Menus"}, {"SELECT", "Power"}})
+	}
 }
+
+// What A does on the focused row (the hint bar).
+settings_hint_a :: proc() -> Hint {
+	rows := settings_rows()
+	row := settings_focused(rows)
+	switch settings_kind(row) {
+	case .Choice: return {"A", row == .Wallpaper ? "Browse" : "Choose"}
+	case .Slider: return {"LEFT / RIGHT", "Adjust"}
+	case .Toggle: return {"A", "Toggle"}
+	case .Open:   return {"A", "Open"}
+	case .Action:
+		#partial switch row {
+		case .Updates: return {"A", "Check"}
+		case .Restart: return {"A", "Restart"}
+		}
+	}
+	return {"A", "Select"}
+}
+
+// ---------------------------------------------------------------------------
+// The value picker (A on a Choice row). app.dropdown_kind is the row it belongs to.
+
+Settings_UI :: struct {
+	scroll, hl_y, rail_y: f32,
+	placed:     bool, // drawn once: positions ease from here on
+	sw:         [Settings_Row]f32, // switch knobs, eased
+	pick_first: int, // first value shown in the picker
+	pick_fresh: bool, // opened this frame (by a click that must not also pick)
+	pick_orig:  string, // the UI theme before the picker's live preview
+	rail:       bool, // the pad is on the section rail, not the rows
+}
+
+@(private = "file")
+sui: Settings_UI
+
+SET_PICK_VISIBLE :: 7
+
+settings_pick_open :: proc(row: Settings_Row) {
+	n, cur := settings_choice_count(row)
+	if n == 0 {
+		#partial switch row {
+		case .Music: set_status("No tracks in APP/assets/bgm")
+		case: set_status("Nothing to choose from")
+		}
+		sfx_back()
+		return
+	}
+	app.dropdown_open = true
+	app.dropdown_kind = row
+	app.dropdown_sel = cur
+	app.dropdown_t = 0
+	app.settings_focus = int(row)
+	sui.pick_first = max(cur - SET_PICK_VISIBLE / 2, 0)
+	sui.pick_fresh = true
+	sui.pick_orig = app.settings.ui_theme
+	sfx_click()
+}
+
+// The picker's highlight moved to value i: the UI theme previews live.
+settings_pick_hover :: proc(i: int) {
+	if app.dropdown_kind == .Ui_Theme do apply_ui_theme(UI_THEMES[i].name)
+}
+
+settings_pick_close :: proc() {
+	if app.dropdown_kind == .Ui_Theme do apply_ui_theme(sui.pick_orig) // undo the preview
+	app.dropdown_open = false
+	sfx_back()
+}
+
+// Closes the picker without a sound (leaving the tab), undoing a theme preview.
+settings_pick_dismiss :: proc() {
+	if app.dropdown_open && app.dropdown_kind == .Ui_Theme do apply_ui_theme(sui.pick_orig)
+	app.dropdown_open = false
+}
+
+settings_pick_choose :: proc(i: int) {
+	row := app.dropdown_kind
+	app.dropdown_open = false
+	if row == .Ui_Theme {
+		apply_ui_theme(UI_THEMES[i].name) // already previewed: keep it
+		save_settings()
+		sfx_click()
+		return
+	}
+	if _, cur := settings_choice_count(row); i == cur {
+		sfx_back()
+		return
+	}
+	settings_set(row, i)
+}
+
+handle_dropdown_input :: proc() {
+	n, _ := settings_choice_count(app.dropdown_kind)
+	if n == 0 {
+		app.dropdown_open = false
+		return
+	}
+	if nav_list(&app.dropdown_sel, n) do settings_pick_hover(app.dropdown_sel)
+	if input.cancel || input.power {
+		settings_pick_close()
+		return
+	}
+	if input.confirm do settings_pick_choose(app.dropdown_sel)
+}
+
+// A theme's look in a little pill (its background, accent and text colors); returns its width.
+settings_draw_swatch :: proc(t: Ui_Theme, x, cy: f32) -> f32 {
+	r := rl.Rectangle{x, cy - 11, 48, 22}
+	rl.DrawRectangleRounded(r, 1, 8, with_alpha(t.bg, 255))
+	rl.DrawRectangleRoundedLinesEx(r, 1, 8, 1.5, with_alpha(COL_TINT, 50))
+	rl.DrawCircleV({r.x + 14, cy}, 6, t.accent)
+	rl.DrawCircleV({r.x + 32, cy}, 6, with_alpha(t.text, 255))
+	return r.width
+}
+
+settings_draw_picker :: proc(row_r, bounds: rl.Rectangle) {
+	app.dropdown_t = smooth_to(app.dropdown_t, app.dropdown_open ? 1 : 0, 18)
+	if !app.dropdown_open && app.dropdown_t < 0.02 do return
+	row := app.dropdown_kind
+	n, cur := settings_choice_count(row)
+	if n == 0 {
+		app.dropdown_open = false
+		return
+	}
+	if row == .Ui_Theme do cur = index_of_ui_theme(sui.pick_orig) // the mark stays on the saved theme
+	app.dropdown_sel = clamp(app.dropdown_sel, 0, n - 1)
+	has_sub := false
+	for i in 0 ..< n {
+		if _, sub := settings_choice(row, i); sub != "" {
+			has_sub = true
+			break
+		}
+	}
+	ih: f32 = has_sub ? 58 : 44
+	vis := min(n, SET_PICK_VISIBLE)
+	scroll_follow(&sui.pick_first, app.dropdown_sel, vis, n)
+
+	a := app.dropdown_t
+	pw := clamp(row_r.width * 0.56, 340, 540)
+	ph := f32(vis) * ih + 16
+	py := clamp(row_r.y + row_r.height * 0.5 - ph * 0.5, bounds.y, max(bounds.y + bounds.height - ph, bounds.y))
+	box := rl.Rectangle{row_r.x + row_r.width - pw, py + (1 - a) * 10, pw, ph}
+	draw_soft_shadow(box, RADIUS, a * 1.6)
+	draw_glass(box, RADIUS, COL_PANEL_SOLID, 0.7, COL_ACCENT, 0.3, a)
+	if a < 0.6 do return
+
+	can_click := app.dropdown_open && !sui.pick_fresh
+	sui.pick_fresh = false
+	clicked_inside := false
+	for k in sui.pick_first ..< sui.pick_first + vis {
+		it := rl.Rectangle{box.x + 8, box.y + 8 + f32(k - sui.pick_first) * ih, box.width - 16, ih}
+		if app.dropdown_open && !input.using_pad && rl.CheckCollisionPointRec(rl.GetMousePosition(), it) {
+			if rl.GetMouseDelta() != {} && app.dropdown_sel != k {
+				app.dropdown_sel = k
+				hover_enter(fmt.tprintf("set-pick-%d", k))
+				settings_pick_hover(k)
+			}
+			if can_click && rl.IsMouseButtonPressed(.LEFT) {
+				clicked_inside = true
+				settings_pick_choose(k)
+			}
+		}
+		sel := k == app.dropdown_sel
+		if sel do draw_glass(it, 10, mix_color(COL_PANEL_HI, COL_ACCENT, 0.3), 0.45, COL_ACCENT, 0.4, refract = 6)
+		name, sub := settings_choice(row, k)
+		ty := has_sub ? it.y + 9 : it.y + (ih - 18) * 0.5
+		draw_radio({it.x + 10, ty, 20, 20}, k == cur, sel)
+		right: f32 = 12
+		if row == .Ui_Theme do right += settings_draw_swatch(UI_THEMES[k], it.x + it.width - 60, it.y + ih * 0.5) + 8
+		draw_t_fit(name, it.x + 42, ty + 1, it.width - 42 - right, 18, sel ? COL_TEXT : COL_MUTED, sel)
+		if sub != "" do draw_t_fit(sub, it.x + 42, it.y + 33, it.width - 54, 13, COL_MUTED, false)
+	}
+	if n > vis do draw_scrollbar({box.x + box.width - 6, box.y + 10, 3, box.height - 20}, f32(sui.pick_first), vis, n, COL_ACCENT_SOFT)
+	if can_click && !clicked_inside && clicked_outside(box) do settings_pick_close()
+}
+
+// ---------------------------------------------------------------------------
+// Drawing
 
 SETTINGS_HELP := [Settings_Row]string {
-	.Ui_Theme    = "Menu colors inspired by classic consoles.",
-	.Ui_Shaders  = "Shaders that draw panels, cards, buttons and bars, from the themes folder. Missing ones come from default.",
-	.Wallpaper   = "Images from APP/assets/bkg. A opens a picker; Left / Right cycles.",
-	.Wallpaper_Auto = "Picks a random wallpaper each period, never repeating until all were shown.",
-	.Music       = "Tracks from APP/assets/bgm.",
-	.Music_Auto  = "Picks a random track each period, never repeating until all were played.",
-	.Volume      = "Background music level.",
+	.Ui_Theme          = "Menu colors inspired by classic consoles. The picker previews each one live.",
+	.Ui_Shaders        = "How panels, cards, buttons and bars are drawn: shader themes from the themes folder. Colors still come from the UI theme.",
+	.Shader_Options    = "Settings the shader theme offers (its theme.css @option list).",
+	.Font              = "Bundled fonts from APP/assets/fonts, then Windows fonts.",
+	.Wallpaper         = "Images and shaders from APP/assets/bkg. A opens the picker; Left / Right cycles.",
 	.Wallpaper_Opacity = "How strongly the wallpaper shows through the dark shading. 50% is the default.",
-	.Font        = "Bundled fonts from APP/assets/fonts, then Windows fonts.",
-	.Xbox_Button = "Saber: the Xbox button only opens Saber's menu (Windows' Game Bar is kept off it while Saber runs). Game Bar: Windows opens Game Bar too.",
-	.Online_Mode = "Lets plugins use the internet (e.g. cover downloads). Turning it off stops all online activity at once.",
-	.Ignored_Drives = "Hard drives (besides the system drive) that are never scanned for games.",
-	.Visible_Tabs = "Choose which tabs show in the header. Settings is always visible.",
-	.Platform_Banner = "The platform strip across the top or bottom of GAMES cards, with the console's logo when a plugin provides one (EasyGameCovers).",
-	.Emulation   = "Video, audio, controls and emulator cores for console games.",
-	.Save_States = "",
-	.Launch_Mode = "",
-	.Updates    = "Downloads the latest release with SaberUpdater, then restarts Saber. Needs Online Mode.",
-	.Desktop     = "Starts Explorer without closing Saber.",
-	.Restart     = "Closes and reopens Saber, e.g. after turning a plugin on or off.",
+	.Wallpaper_Auto    = "Picks a random wallpaper each period, never repeating until all were shown.",
+	.Visible_Tabs      = "Choose which tabs show in the header. Settings is always visible.",
+	.Home_Per_Row      = "How many games fit in a row on Home before it wraps into a grid. Unlimited keeps one long carousel.",
+	.Banner_Backdrop   = "How dark Home gets behind a live 3DS banner, so it stands out from the wallpaper.",
+	.Platform_Banner   = "The platform strip across the top or bottom of GAMES cards, with the console's logo when a plugin provides one (EasyGameCovers).",
+	.Music             = "Tracks from APP/assets/bgm. Plays on the menus; games and the file explorer pause it.",
+	.Volume            = "Background music level.",
+	.Music_Auto        = "Picks a random track each period, never repeating until all were played.",
+	.Emulation         = "Video, audio, controls, speed and emulator cores for console games, for all games or one.",
+	.Save_States       = "",
+	.Ignored_Drives    = "Hard drives (besides the system drive) that are never scanned for games.",
+	.Xbox_Button       = "Saber: the Xbox button only opens Saber's menu (Windows' Game Bar is kept off it while Saber runs). Game Bar: Windows opens Game Bar too.",
+	.Online_Mode       = "Lets plugins use the internet (e.g. cover downloads). Turning it off stops all online activity at once.",
+	.Updates           = "Downloads the latest release with SaberUpdater, then restarts Saber. Needs Online Mode.",
+	.Launch_Mode       = "",
+	.Startup_Programs  = "As the account shell, also start the programs Windows would at sign-in (Run keys, Startup folders). Applies from the next sign-in.",
+	.Desktop           = "Starts Explorer without closing Saber.",
+	.Restart           = "Closes and reopens Saber, e.g. after turning a plugin on or off.",
 }
-
-ROW_H :: 62
-ROW_GAP :: 8
 
 SAVE_MODE_HELP := [Save_Mode]string {
 	.None    = "No save states: games only keep their own saves. Applies to the next game you start.",
@@ -760,95 +1141,286 @@ SAVE_MODE_SHORT := [Save_Mode]string {
 	.Free    = "20 slots with screenshots, plus Suspend",
 }
 
+settings_help :: proc(row: Settings_Row) -> string {
+	#partial switch row {
+	case .Launch_Mode: return platforms.LAUNCH_MODE_HELP[app.settings.launch_mode]
+	case .Save_States: return SAVE_MODE_HELP[app.settings.save_mode]
+	}
+	return SETTINGS_HELP[row]
+}
+
+// The text (and its color) on the right of an Open / Action row.
+settings_value_text :: proc(row: Settings_Row) -> (string, rl.Color) {
+	#partial switch row {
+	case .Visible_Tabs:
+		if app.settings.hidden_tabs != {} do return fmt.tprintf("%d hidden", card(app.settings.hidden_tabs)), COL_MUTED
+		return "All shown", COL_MUTED
+	case .Emulation: return "Video, audio, controls", COL_MUTED
+	case .Shader_Options:
+		n := len(fx_main().opts)
+		return fmt.tprintf("%d option%s", n, n == 1 ? "" : "s"), COL_MUTED
+	case .Ignored_Drives:
+		if app.settings.ignore_drives != 0 do return drive_letters(app.settings.ignore_drives, ", "), COL_MUTED
+		return "None", COL_MUTED
+	case .Updates:
+		st := update_get_state()
+		#partial switch st {
+		case .Failed:     return UPDATE_STATUS[st], COL_WARN
+		case .Up_To_Date: return UPDATE_STATUS[st], COL_ACCENT
+		}
+		if !app.settings.online_mode do return "Needs Online Mode", COL_MUTED
+		return UPDATE_STATUS[st], COL_MUTED
+	case .Desktop: return "Open Explorer", COL_MUTED
+	}
+	return "", COL_MUTED
+}
+
+SET_ROW_H :: 56
+SET_HEAD_H :: 50
+SET_HELP_H :: 66
+ROW_GAP :: 8 // also the plugin settings list's
+
 draw_settings :: proc(w, h: f32) {
 	top := f32(HEADER_H + 28)
 	draw_heading("SETTINGS", -1, top)
-	pw := min(w - PAD * 2, 880)
+	modal := app.dropdown_open || drives_menu.open || tabs_menu.open || bkg_picker.open || fxm.open
+	rows := settings_rows()
+	focus := settings_focused(rows)
+
+	pw := min(w - PAD * 2, 1240)
 	x := (w - pw) * 0.5
 	y := top + 36
+	area_h := h - FOOTER_H - 30 - y
+	rail_w: f32 = pw >= 820 ? clamp(pw * 0.24, 210, 270) : 0 // narrow windows: rows only
+	gap: f32 = rail_w > 0 ? 44 : 0
+	// frosted panels behind the rail and the list, so they read over any wallpaper
+	if rail_w > 0 do settings_draw_backdrop({x - 14, y - 14, rail_w + 28, area_h + 28})
+	settings_draw_backdrop({x + rail_w + gap - 18, y - 14, pw - rail_w - gap + 36, area_h + 28})
+	if rail_w > 0 do settings_draw_rail({x, y, rail_w, area_h}, rows, focus, modal)
+	settings_draw_content({x + rail_w + gap, y, pw - rail_w - gap, area_h}, rows, focus, modal)
+	sui.placed = true
 
-	// Rows past the screen scroll so the focused one (and the help line under the last) stays visible.
-	step := f32(ROW_H + ROW_GAP)
-	view := h - y - 80
-	target := app.scroll[.Settings]
-	fy := f32(app.settings_focus) * step
-	if fy - target < 0 do target = fy
-	if fy + step + 30 - target > view do target = fy + step + 30 - view
-	target = clamp(target, 0, max(f32(SETTINGS_ROWS) * step + 30 - view, 0))
-	app.scroll[.Settings] = smooth_to(app.scroll[.Settings], target, 14)
-	list := rl.Rectangle{0, y - 4, w, view + 34}
-	y -= app.scroll[.Settings]
-	push_clip(list)
-
-	launch_row, save_row: rl.Rectangle
-	for row in Settings_Row {
-		i := int(row)
-		r := rl.Rectangle{x, y + f32(i) * step, pw, ROW_H}
-		focused := app.settings_focus == i
-		if r.y + r.height < list.y || r.y > list.y + list.height do continue
-		if !app.dropdown_open && !drives_menu.open && !tabs_menu.open && !bkg_picker.open && mouse_over(r) && mouse_over(list) && app.settings_focus != i {
-			app.settings_focus = i
-			hover_enter(fmt.tprintf("set-%d", i))
-		}
-		draw_panel(r, focused)
-		if focused do rl.DrawRectangleRounded({r.x + 8, r.y + 16, 3, r.height - 32}, 1, 4, COL_ACCENT)
-		draw_t(SETTINGS_LABELS[row], r.x + 26, r.y + (ROW_H - 20) * 0.5, 20, focused ? COL_TEXT : COL_MUTED)
-
-		val := rl.Rectangle{r.x + r.width * 0.4, r.y + 10, r.width * 0.6 - 16, ROW_H - 20}
-		clicked := rl.IsMouseButtonPressed(.LEFT)
-		d := 0
-		switch row {
-		case .Ui_Theme: d = draw_stepper(val, app.settings.ui_theme, index_of_ui_theme(app.settings.ui_theme), len(UI_THEMES), focused)
-		case .Ui_Shaders:
-			names := ui_fx_themes()
-			cur := 0
-			for n, i in names do if eq_fold(n, ui_fx_theme_name()) do cur = i
-			d = draw_stepper(val, ui_fx_theme_name(), cur, len(names), focused)
-		case .Wallpaper:
-			d = draw_stepper(val, app.settings.bkg != "" ? app.settings.bkg : "None", index_of_name(theme.bkg_files[:], app.settings.bkg), len(theme.bkg_files), focused)
-			if d == 0 && clicked && !app.dropdown_open && !drives_menu.open && !tabs_menu.open && !bkg_picker.open && mouse_over(val) do bkg_picker_open()
-		case .Wallpaper_Auto, .Music_Auto:
-			m := row == .Wallpaper_Auto ? app.settings.bkg_auto.mode : app.settings.bgm_auto.mode
-			d = draw_stepper(val, AUTO_CHANGE_NAMES[m], int(m), len(Auto_Change), focused)
-		case .Music:
-			d = draw_stepper(val, app.settings.bgm != "" ? filepath.stem(app.settings.bgm) : "None", index_of_name(theme.bgm_files[:], app.settings.bgm), len(theme.bgm_files), focused)
-		case .Font: d = draw_stepper(val, ui_font_name, max(index_of_font(app.settings.font), 0), len(font_choices), focused)
-		case .Online_Mode: d = draw_stepper(val, app.settings.online_mode ? "On" : "Off", app.settings.online_mode ? 1 : 0, 2, focused)
-		case .Platform_Banner: d = draw_stepper(val, PLATFORM_BANNER_NAMES[app.settings.platform_banner], int(app.settings.platform_banner), len(Platform_Banner), focused)
-		case .Xbox_Button: d = draw_stepper(val, app.settings.guide_gamebar ? "Game Bar" : "Saber", app.settings.guide_gamebar ? 1 : 0, 2, focused)
-		case .Volume:
-			if draw_slider(val, &app.settings.volume, focused, 1) {
-				if theme.has_music do rl.SetMusicVolume(theme.music, app.settings.volume)
-			}
-		case .Wallpaper_Opacity: draw_slider(val, &app.settings.bkg_opacity, focused, 2)
-		case .Save_States, .Launch_Mode:
-			save := row == .Save_States
-			if save do save_row = r
-			else do launch_row = r
-			draw_select_box(val, save ? SAVE_MODE_NAMES[app.settings.save_mode] : LAUNCH_MODE_NAMES[app.settings.launch_mode], focused)
-			if !app.dropdown_open && mouse_over(val) && clicked do settings_change(row, 0)
-		case .Ignored_Drives, .Visible_Tabs, .Emulation, .Updates, .Desktop, .Restart:
-			label := SETTINGS_ACTION_LABELS[row]
-			if row == .Updates do label = UPDATE_STATUS[update_get_state()]
-			if row == .Ignored_Drives && app.settings.ignore_drives != 0 do label = drive_letters(app.settings.ignore_drives, ", ")
-			if row == .Visible_Tabs && app.settings.hidden_tabs != {} do label = fmt.tprintf("%d hidden", card(app.settings.hidden_tabs))
-			draw_t_right(label, val.x + val.width - 40, val.y + 11, 18, focused ? COL_TEXT : COL_MUTED)
-			draw_glyph("A", val.x + val.width - 26, val.y + val.height * 0.5)
-			if !drives_menu.open && !tabs_menu.open && !bkg_picker.open && mouse_over(r) && clicked do settings_change(row, 0)
-		}
-		if d != 0 do settings_change(row, d)
-	}
-
-	help := SETTINGS_HELP[Settings_Row(app.settings_focus)]
-	if Settings_Row(app.settings_focus) == .Launch_Mode do help = platforms.LAUNCH_MODE_HELP[app.settings.launch_mode]
-	if Settings_Row(app.settings_focus) == .Save_States do help = SAVE_MODE_HELP[app.settings.save_mode]
-	if !app.dropdown_open && !drives_menu.open && !tabs_menu.open && !bkg_picker.open do draw_t(help, x + 4, y + f32(SETTINGS_ROWS) * step + 8, 16, COL_MUTED)
-	pop_clip()
-
-	draw_dropdown(app.dropdown_kind == .Save_Mode ? save_row : launch_row)
 	drives_menu_draw(w, h)
 	tabs_menu_draw(w, h)
 	bkg_picker_draw(w, h)
+	fx_menu_draw(w, h)
+}
+
+settings_draw_backdrop :: proc(r: rl.Rectangle) {
+	draw_soft_shadow(r, RADIUS + 4, 1.4)
+	draw_glass(r, RADIUS + 4, COL_PANEL_SOLID, 0.72, refract = 4)
+	rl.DrawRectangleRoundedLinesEx(r, roundness(r, RADIUS + 4), 10, 1, COL_FAINT)
+}
+
+settings_draw_rail :: proc(rail: rl.Rectangle, rows: []Settings_Row, focus: Settings_Row, modal: bool) {
+	ih: f32 = 50
+	active := settings_section_of(focus)
+	ay := rail.y + f32(int(active)) * (ih + 4)
+	sui.rail_y = sui.placed ? smooth_to(sui.rail_y, ay, 18) : ay
+	hl := rl.Rectangle{rail.x, sui.rail_y, rail.width, ih}
+	draw_glass(hl, 14, mix_color(COL_PANEL_HI, COL_ACCENT, sui.rail ? 0.45 : 0.3), 0.45, COL_ACCENT, sui.rail ? 0.8 : 0.35, refract = 6)
+	if sui.rail do draw_triangle_dir(hl.x + hl.width - 18, hl.y + ih * 0.5, 12, .Right, COL_ACCENT)
+	for sec in Settings_Section {
+		r := rl.Rectangle{rail.x, rail.y + f32(int(sec)) * (ih + 4), rail.width, ih}
+		on := sec == active
+		hovered := !modal && mouse_over(r)
+		if hovered && !on {
+			rl.DrawRectangleRounded(r, roundness(r, 14), 8, with_alpha(COL_TINT, 14))
+			hover_enter(fmt.tprintf("set-sec-%d", int(sec)))
+			if rl.IsMouseButtonPressed(.LEFT) {
+				settings_jump(sec, rows)
+				sui.rail = false
+			}
+		}
+		draw_menu_icon(SETTINGS_SECTION_ICONS[sec], {r.x + 30, r.y + ih * 0.5}, MENU_ICON_R, on ? COL_ACCENT : COL_MUTED)
+		draw_t_fit(SETTINGS_SECTION_NAMES[sec], r.x + 58, r.y + (ih - 19) * 0.5, r.width - 70, 19, on || hovered ? COL_TEXT : COL_MUTED, false)
+	}
+
+	// about Saber, when there's room under the sections
+	card := rl.Rectangle{rail.x, rail.y + rail.height - 100, rail.width, 100}
+	if card.y < rail.y + f32(len(Settings_Section)) * (ih + 4) + 16 do return
+	draw_glass(card, 14, COL_PANEL, 0.35, refract = 4)
+	draw_t("SABER", card.x + 16, card.y + 14, 13, COL_ACCENT)
+	draw_t(fmt.tprintf("v%s", saber_version()), card.x + 22 + measure_t("SABER", 13), card.y + 14, 13, COL_MUTED)
+	draw_t_fit(LAUNCH_MODE_NAMES[app.settings.launch_mode], card.x + 16, card.y + 40, card.width - 32, 16, COL_TEXT, false)
+	online := app.settings.online_mode
+	rl.DrawCircleV({card.x + 20, card.y + 75}, 4, online ? COL_ACCENT : COL_MUTED)
+	draw_t(online ? "Online Mode on" : "Offline", card.x + 32, card.y + 67, 14, COL_MUTED)
+}
+
+settings_draw_content :: proc(content: rl.Rectangle, rows: []Settings_Row, focus: Settings_Row, modal: bool) {
+	focus := focus
+	// rows with a title before each section's first one
+	Item :: struct {
+		head: bool,
+		sec:  Settings_Section,
+		row:  Settings_Row,
+	}
+	items := make([dynamic]Item, 0, len(rows) + len(Settings_Section), context.temp_allocator)
+	for r, i in rows {
+		sec := settings_section_of(r)
+		if i == 0 || settings_section_of(rows[i - 1]) != sec do append(&items, Item{head = true, sec = sec})
+		append(&items, Item{sec = sec, row = r})
+	}
+	ys := make([]f32, len(items) + 1, context.temp_allocator)
+	fi := 0
+	for it, i in items {
+		hgt: f32 = SET_ROW_H + 6
+		if it.head do hgt = i == 0 ? SET_HEAD_H - 14 : SET_HEAD_H
+		ys[i + 1] = ys[i] + hgt
+		if !it.head && it.row == focus do fi = i
+	}
+	total := ys[len(items)]
+
+	list := rl.Rectangle{content.x, content.y, content.width - 12, content.height - SET_HELP_H}
+	// the mouse wheel moves the focus a row per notch
+	if !modal && mouse_over(list) {
+		if wm := rl.GetMouseWheelMove(); wm != 0 {
+			i := clamp(settings_row_index(rows, focus) + (wm > 0 ? -1 : 1), 0, len(rows) - 1)
+			if rows[i] != focus {
+				app.settings_focus = int(rows[i])
+				focus = rows[i]
+				sfx_click()
+				for it, k in items do if !it.head && it.row == focus do fi = k
+			}
+		}
+	}
+
+	// scroll keeps the focused row (and its section title) in view
+	target := sui.scroll
+	view_top := fi > 0 && items[fi - 1].head ? ys[fi - 1] : ys[fi]
+	view_bottom := ys[fi] + SET_ROW_H + 8
+	if view_top < target do target = view_top
+	if view_bottom > target + list.height do target = view_bottom - list.height
+	target = clamp(target, 0, max(total - list.height, 0))
+	sui.scroll = sui.placed ? smooth_to(sui.scroll, target, 16) : target
+	sui.hl_y = sui.placed ? smooth_to(sui.hl_y, ys[fi], 22) : ys[fi]
+
+	push_clip({list.x - 6, list.y - 2, list.width + 12, list.height + 4})
+	hl := rl.Rectangle{list.x, list.y + sui.hl_y - sui.scroll, list.width, SET_ROW_H}
+	if sui.rail {
+		rl.DrawRectangleRounded(hl, roundness(hl, 12), 8, with_alpha(COL_TINT, 24)) // where Right lands
+	} else {
+		draw_glass(hl, 12, mix_color(COL_PANEL_HI, COL_ACCENT, 0.3), 0.45, COL_ACCENT, 0.4, refract = 6)
+	}
+	focus_r := rl.Rectangle{}
+	for it, i in items {
+		ry := list.y + ys[i] - sui.scroll
+		if it.head {
+			if ry + SET_HEAD_H < list.y || ry > list.y + list.height do continue
+			hy := ry + (i == 0 ? 6 : 20)
+			label := ascii_upper(SETTINGS_SECTION_NAMES[it.sec], context.temp_allocator)
+			draw_t(label, list.x + 10, hy - 1, 14, COL_ACCENT)
+			lx := list.x + 22 + measure_t(label, 14)
+			rl.DrawRectangleRec({lx, hy + 7, list.x + list.width - lx - 6, 1}, COL_FAINT)
+			continue
+		}
+		r := rl.Rectangle{list.x, ry, list.width, SET_ROW_H}
+		if it.row == focus do focus_r = r
+		if r.y + r.height < list.y - 2 || r.y > list.y + list.height do continue
+		if !modal && (it.row != focus || sui.rail) && mouse_over(r) && mouse_over(list) && rl.GetMouseDelta() != {} {
+			app.settings_focus = int(it.row)
+			sui.rail = false
+			hover_enter(fmt.tprintf("set-%d", int(it.row)))
+		}
+		settings_draw_row(r, it.row, it.row == focus && !sui.rail, modal)
+	}
+	pop_clip()
+	if total > list.height {
+		track := rl.Rectangle{list.x + list.width + 6, list.y, 4, list.height}
+		rl.DrawRectangleRounded(track, 1, 4, with_alpha(COL_TINT, 20))
+		th := track.height * list.height / total
+		rl.DrawRectangleRounded({track.x, track.y + (track.height - th) * sui.scroll / (total - list.height), 4, th}, 1, 4, COL_ACCENT_SOFT)
+	}
+
+	// what the focused row does
+	help_y := content.y + content.height - SET_HELP_H + 14
+	rl.DrawRectangleRec({content.x, help_y - 8, content.width, 1}, COL_FAINT)
+	emu_draw_wrapped(settings_help(focus), content.x + 4, help_y, content.width - 8, 15, 2, COL_MUTED)
+
+	settings_draw_picker(focus_r, content)
+}
+
+settings_draw_row :: proc(r: rl.Rectangle, row: Settings_Row, focused, modal: bool) {
+	if !focused do rl.DrawRectangleRounded(r, roundness(r, 12), 8, with_alpha(COL_TINT, 12))
+	clicked := !modal && focused && mouse_over(r) && rl.IsMouseButtonPressed(.LEFT)
+	cy := r.y + r.height * 0.5
+	split := r.width * 0.46
+	label := SETTINGS_LABELS[row]
+	label_w := min(measure_t(label, 19), split - 40)
+	draw_t_fit(label, r.x + 22, cy - 9.5, split - 40, 19, focused ? COL_TEXT : COL_MUTED, focused)
+
+	// theme music playing: a little equalizer after the label
+	if row == .Music && theme.has_music && rl.IsMusicStreamPlaying(theme.music) {
+		t := f32(rl.GetTime())
+		ex := r.x + 22 + label_w + 12
+		for b in 0 ..< 3 {
+			bh := 4 + 10 * (0.5 + 0.5 * math.sin(t * 7 + f32(b) * 1.9))
+			rl.DrawRectangleRounded({ex + f32(b) * 5, cy + 7 - bh, 3, bh}, 1, 4, COL_ACCENT)
+		}
+	}
+
+	val := rl.Rectangle{r.x + split, r.y + 6, r.width - split - 12, r.height - 12}
+	switch settings_kind(row) {
+	case .Choice:
+		n, cur := settings_choice_count(row)
+		value := settings_choice_value(row)
+		if row == .Ui_Theme do settings_draw_swatch(UI_THEMES[cur], val.x - 60, cy)
+		if row == .Wallpaper {
+			th := rl.Rectangle{val.x + 2, r.y + 8, (r.height - 16) * 16.0 / 9.0, r.height - 16}
+			if theme.has_bkg {
+				draw_texture_rounded(theme.bkg_tex, th, 6)
+			} else if theme.bkg_shader.ok {
+				thumb_shader_draw(&theme.bkg_shader, th, 6)
+			} else {
+				rl.DrawRectangleRounded(th, roundness(th, 6), 6, with_alpha(COL_TINT, 16))
+				draw_menu_icon(.Image, {th.x + th.width * 0.5, th.y + th.height * 0.5}, 8, COL_MUTED)
+			}
+			rl.DrawRectangleRoundedLinesEx(th, roundness(th, 6), 6, 1, COL_FAINT)
+			val.x += th.width + 10
+			val.width -= th.width + 10
+		}
+		if row == .Launch_Mode || row == .Save_States {
+			draw_select_box(val, value, focused)
+			if clicked do settings_change(row, 0)
+			break
+		}
+		counted := n > 2 && (row == .Ui_Theme || row == .Ui_Shaders || row == .Font || row == .Wallpaper || row == .Music)
+		if d := draw_stepper(val, value, cur, counted ? n : 0, focused); d != 0 && !modal {
+			settings_change(row, d)
+		} else if clicked {
+			settings_change(row, 0)
+		}
+	case .Slider:
+		if row == .Volume {
+			if draw_slider(val, &app.settings.volume, focused, 1) && theme.has_music do rl.SetMusicVolume(theme.music, app.settings.volume)
+		} else {
+			draw_slider(val, &app.settings.bkg_opacity, focused, 2)
+		}
+	case .Toggle:
+		on := settings_toggle_on(row)
+		k: f32 = on ? 1 : 0
+		sui.sw[row] = sui.placed ? smooth_to(sui.sw[row], k, 16) : k
+		sw := rl.Rectangle{r.x + r.width - 76, cy - 15, 58, 30}
+		draw_switch(sw, sui.sw[row], focused)
+		draw_t_right(on ? "On" : "Off", sw.x - 14, cy - 8, 16, COL_MUTED)
+		if clicked do settings_change(row, 0)
+	case .Open, .Action:
+		text, col := settings_value_text(row)
+		right := r.x + r.width - 52
+		if settings_kind(row) == .Open {
+			draw_triangle_dir(r.x + r.width - 26, cy, 14, .Right, focused ? COL_ACCENT : COL_MUTED)
+			right = r.x + r.width - 46
+		} else {
+			draw_glyph("A", r.x + r.width - 40, cy)
+		}
+		draw_t_right(text, right, cy - 8, 16, col)
+		if row == .Updates && update_get_state() == .Checking {
+			a := f32(rl.GetTime()) * 360
+			rl.DrawRing({right - measure_t(text, 16) - 16, cy}, 5, 8, a, a + 270, 16, COL_ACCENT)
+		}
+		if clicked do settings_change(row, 0)
+	}
 }
 
 // "< value  2/5 >" control (count 0: no counter); returns -1 / +1 when an arrow is clicked.
@@ -898,39 +1470,6 @@ draw_select_box :: proc(r: rl.Rectangle, value: string, focused: bool) {
 	draw_glass(r, r.height * 0.5, COL_PANEL, 0.2, COL_ACCENT, focused ? 0.35 : 0, refract = 6)
 	draw_t(value, r.x + 16, r.y + 11, 18, focused ? COL_TEXT : COL_MUTED)
 	draw_triangle_dir(r.x + r.width - 22, r.y + r.height * 0.5 + 2, 14, .Down, focused ? COL_ACCENT : COL_MUTED)
-}
-
-DROP_ITEM_H :: 58
-
-draw_dropdown :: proc(row: rl.Rectangle) {
-	target: f32 = app.dropdown_open ? 1 : 0
-	app.dropdown_t = smooth_to(app.dropdown_t, target, 18)
-	if !app.dropdown_open && app.dropdown_t < 0.02 do return
-	n := dropdown_count()
-	box := rl.Rectangle{row.x + row.width * 0.4, row.y + 4, row.width * 0.6 - 6, f32(n) * DROP_ITEM_H + 12}
-	box.height *= 0.85 + 0.15 * app.dropdown_t
-	a := app.dropdown_t
-	draw_soft_shadow(box, RADIUS, a * 1.6)
-	draw_glass(box, RADIUS, COL_PANEL_SOLID, 0.6, COL_ACCENT, 0.25, a)
-	if a < 0.6 do return
-
-	clicked_inside := false
-	for i in 0 ..< n {
-		it := rl.Rectangle{box.x + 6, box.y + 6 + f32(i) * DROP_ITEM_H, box.width - 12, DROP_ITEM_H}
-		if app.dropdown_open && list_row_mouse("mode", i, it, &app.dropdown_sel, modal = false) {
-			clicked_inside = true
-			dropdown_choose(i)
-		}
-		if i == app.dropdown_sel do draw_glass(it, RADIUS - 6, mix_color(COL_PANEL_HI, COL_ACCENT, 0.3), 0.45, COL_ACCENT, 0.4, refract = 6)
-		name, help, current := dropdown_item(i)
-		if current do rl.DrawCircleV({it.x + 16, it.y + 20}, 4, COL_ACCENT)
-		draw_t(name, it.x + 30, it.y + 9, 18, i == app.dropdown_sel ? COL_TEXT : COL_MUTED)
-		draw_t_fit(help, it.x + 30, it.y + 33, it.width - 40, 13, COL_MUTED, false)
-	}
-	if app.dropdown_open && !clicked_inside && clicked_outside(box) {
-		app.dropdown_open = false
-		sfx_back()
-	}
 }
 
 // ---------------------------------------------------------------------------

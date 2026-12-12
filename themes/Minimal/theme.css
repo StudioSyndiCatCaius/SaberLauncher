@@ -1,0 +1,51 @@
+/* Minimal: inspired by modern launcher storefronts. Art-first cards (the box art fills the card,
+   the title sits centred under it), hairline panes, underlined tabs, a darker room so the art
+   carries the colour. See themes/README.md ("theme.css"). */
+
+:root { radius: 12px; blur: 0.5; refraction: 0; shadow: 0.8; }
+wallpaper { dim: 1.4; }
+header { tab-style: underline; logo: none; }
+heading { color: muted; font-size: 14px; }
+button { radius: 8px; }
+card {
+	radius: 12px;
+	padding: 0;
+	title: below;
+	text-align: center;
+	title-size: 15px;
+	tint: none;
+	lift: 2px;
+	focus-scale: 1.04;
+}
+
+/* Options: Settings > Shader options. The shaders read them as OPT_<NAME>. */
+@option solidity {
+	label: "Pane opacity";
+	type: slider; min: 0.5; max: 1; step: 0.05; default: 0.9;
+	help: "How solid panels, cards and the header are. Lower lets the wallpaper show through.";
+}
+@option borders {
+	label: "Hairline edges";
+	type: toggle; default: on;
+	help: "A one-pixel outline around every pane.";
+}
+@option focus {
+	label: "Focus style";
+	type: choice; values: Ring, Glow, Fill; default: 0;
+	help: "Ring: a crisp accent outline. Glow: a soft accent halo. Fill: the focused pane takes on the accent.";
+}
+@option accent_buttons {
+	label: "Accent buttons";
+	type: toggle; default: on;
+	help: "The focused button fills with the accent colour, like a call-to-action.";
+}
+@option backdrop {
+	label: "Backdrop";
+	type: choice; values: Gradient, Flat, Dots; default: 0;
+	help: "What's behind the menus when no wallpaper is set.";
+}
+@option grain {
+	label: "Film grain";
+	type: slider; min: 0; max: 1; step: 0.05; default: 0;
+	help: "A faint noise over panes and the backdrop.";
+}

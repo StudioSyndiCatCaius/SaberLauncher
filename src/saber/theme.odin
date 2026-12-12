@@ -74,6 +74,8 @@ UI_THEMES := [?]Ui_Theme {
 	{"Wii U", {220, 226, 232, 255}, {244, 247, 250, 222}, {255, 255, 255, 246}, {242, 245, 248, 250}, {0, 168, 206, 255}, {50, 56, 66, 255}, {124, 134, 148, 255}, {200, 208, 218, 255}, {226, 70, 60, 255}, true},
 	// Switch: basic black, neon blue focus
 	{"Switch", {45, 45, 45, 255}, {60, 60, 60, 210}, {74, 74, 74, 236}, {52, 52, 52, 248}, {0, 194, 228, 255}, {255, 255, 255, 255}, {170, 170, 170, 255}, {35, 35, 35, 255}, {255, 70, 85, 255}, false},
+	// Midnight: storefront navy with a teal accent (pairs with the Minimal shader theme)
+	{"Midnight", {9, 13, 22, 255}, {20, 26, 38, 206}, {30, 38, 54, 232}, {15, 20, 30, 250}, {45, 212, 191, 255}, {236, 241, 248, 255}, {140, 152, 172, 255}, {5, 8, 14, 255}, {244, 114, 182, 255}, false},
 	// Switch: basic white
 	{"Switch Light", {235, 235, 235, 255}, {250, 250, 250, 225}, {255, 255, 255, 248}, {245, 245, 245, 250}, {0, 168, 220, 255}, {45, 45, 45, 255}, {130, 130, 130, 255}, {215, 215, 215, 255}, {230, 0, 18, 255}, true},
 }
@@ -454,7 +456,7 @@ draw_wallpaper :: proc(w, h: f32) {
 	}
 	// darken for legibility, heavier at the edges
 	// Wallpaper opacity: 0.5 = this shading as designed, 1 = none, 0 = twice as dark
-	k := 2 * (1 - app.settings.bkg_opacity)
+	k := 2 * (1 - app.settings.bkg_opacity) * ui_css.dim // theme.css wallpaper { dim }
 	sa :: proc(a, k: f32) -> u8 { return u8(clamp(a * k, 0, 255)) }
 	rl.DrawRectangle(0, 0, i32(w), i32(h), with_alpha(COL_SHADE, sa(ui_theme_light ? 140 : 110, k)))
 	band := i32(h * 0.35)
@@ -518,7 +520,19 @@ uniform vec4 params;
 uniform vec4 accent;
 uniform vec4 warn;
 uniform float time;
-#line 1 0
+uniform vec4 ink;
+uniform vec4 paper;
+uniform vec2 mouse;
+uniform float opts[16];
+#define EL_BLUR 0
+#define EL_PANEL 1
+#define EL_CARD 2
+#define EL_BUTTON 3
+#define EL_BAR 4
+#define EL_SHADOW 5
+#define EL_FOCUS 6
+#define EL_PROGRESS 7
+#define EL_BACKGROUND 8
 `
 
 Fx_Uniform :: enum {
@@ -531,6 +545,10 @@ Fx_Uniform :: enum {
 	Warn,
 	Time,
 	Backdrop,
+	Ink,
+	Paper,
+	Mouse,
+	Opts,
 }
 
 FX_UNIFORM_NAMES := [Fx_Uniform]cstring {
@@ -543,18 +561,25 @@ FX_UNIFORM_NAMES := [Fx_Uniform]cstring {
 	.Warn     = "warn",
 	.Time     = "time",
 	.Backdrop = "backdrop",
+	.Ink      = "ink",
+	.Paper    = "paper",
+	.Mouse    = "mouse",
+	.Opts     = "opts",
 }
 
 Fx_Shader :: struct {
 	sh:  rl.Shader,
 	ok:  bool,
 	loc: [Fx_Uniform]i32,
+	src: int, // fx_state.themes index of the theme it came from (its options feed `opts`)
 }
 
 ui_fx: [Ui_Fx]Fx_Shader
 ui_fx_loaded: bool
 
-// themes/ next to Saber.exe, else the repo's one folder up (dev); "" = none (built-in default only).
+// The first themes/ folder: next to Saber.exe, else the repo's one folder up (dev); "" = none
+// (built-in default only). Where plugins install themes; themes are read from every folder
+// (themes_dirs, theme_path in ui_fx_theme.odin).
 themes_dir :: proc() -> string {
 	for d in ([]string{tjoin({app.exe_dir, "themes"}), tjoin({app.exe_dir, "..", "themes"})}) do if os.is_dir(d) do return d
 	return ""
@@ -564,12 +589,11 @@ themes_dir :: proc() -> string {
 ui_fx_themes :: proc() -> []string {
 	out := make([dynamic]string, context.temp_allocator)
 	append(&out, UI_FX_DEFAULT)
-	if dir := themes_dir(); dir != "" {
+	for dir in themes_dirs() {
 		fis, _ := list_dir(dir)
-		start := len(out)
-		for fi in fis do if fi.type == .Directory && !eq_fold(fi.name, UI_FX_DEFAULT) && fi.name[0] != '.' do append(&out, fi.name)
-		slice.sort_by(out[start:], proc(a, b: string) -> bool {return ascii_lower(a, context.temp_allocator) < ascii_lower(b, context.temp_allocator)})
+		for fi in fis do if fi.type == .Directory && fi.name[0] != '.' && !contains_fold(out[:], fi.name) do append(&out, fi.name)
 	}
+	slice.sort_by(out[1:], proc(a, b: string) -> bool {return ascii_lower(a, context.temp_allocator) < ascii_lower(b, context.temp_allocator)})
 	return out[:]
 }
 
@@ -584,7 +608,7 @@ cycle_ui_shaders :: proc(delta: int) {
 	next := strings.clone(names[cycle(cur, delta, len(names))])
 	delete(app.settings.ui_shaders)
 	app.settings.ui_shaders = next
-	ui_fx_load() // also how an edited shader is picked up: step away and back
+	ui_fx_request_reload() // between frames: this can run mid-draw (a click)
 	save_settings()
 	sfx_click()
 }
@@ -596,9 +620,9 @@ ui_fx_read :: proc(theme_name: string, level: int, file: string) -> (text: strin
 	switch level {
 	case 0, 1:
 		if level == 0 && eq_fold(theme_name, UI_FX_DEFAULT) do return // same folder as level 1
-		dir := themes_dir()
+		dir := theme_path(level == 0 ? theme_name : UI_FX_DEFAULT)
 		if dir == "" do return
-		data, err := os.read_entire_file(tjoin({dir, level == 0 ? theme_name : UI_FX_DEFAULT, file}), context.temp_allocator)
+		data, err := os.read_entire_file(tjoin({dir, file}), context.temp_allocator)
 		if err != nil || len(data) == 0 do return
 		return string(data), true
 	case 2:
@@ -656,9 +680,12 @@ ui_fx_expand :: proc(b: ^strings.Builder, theme_name: string, inc: int, text: st
 	return true
 }
 
-ui_fx_compile :: proc(fx: ^Fx_Shader, theme_name: string, level, inc: int, file, text: string, log: ^strings.Builder) -> bool {
+ui_fx_compile :: proc(fx: ^Fx_Shader, e: Ui_Fx, theme_name: string, level, inc: int, file, text, defines: string, log: ^strings.Builder) -> bool {
 	b := strings.builder_make(context.temp_allocator)
 	strings.write_string(&b, UI_FX_HEAD)
+	fmt.sbprintfln(&b, "#define UI_ELEMENT %d", int(e))
+	strings.write_string(&b, defines)
+	strings.write_string(&b, "#line 1 0\n")
 	files := make([dynamic]string, context.temp_allocator)
 	append(&files, fmt.tprintf("%s/%s", UI_FX_LEVEL_NAMES[level], file))
 	if !ui_fx_expand(&b, theme_name, inc, text, &files, 0, log) do return false
@@ -685,7 +712,12 @@ ui_fx_unload :: proc() {
 ui_fx_load :: proc() {
 	ui_fx_unload()
 	ui_fx_loaded = true
-	name := ui_fx_theme_name()
+	fx_manifests_reset()
+	m := fx_main()
+	name := m.folder
+	main_name := name
+	src := fx_state.main
+	defines := fx_opt_defines(m)
 	log := strings.builder_make(context.temp_allocator)
 	failed := 0
 	for e in Ui_Fx {
@@ -701,7 +733,10 @@ ui_fx_load :: proc() {
 				file := strings.concatenate({UI_FX_NAMES[e], ext}, context.temp_allocator)
 				text, ok := ui_fx_read(name, level, file)
 				if !ok do continue
-				if ui_fx_compile(fx, name, level, inc, file, text, &log) do break tries
+				if ui_fx_compile(fx, e, name, level, inc, file, text, defines, &log) {
+					fx.src = src
+					break tries
+				}
 				failed += 1
 				continue tries // broken: the next attempt, not another extension
 			}
@@ -709,13 +744,14 @@ ui_fx_load :: proc() {
 		if !fx.ok do fmt.sbprintfln(&log, "  %s: no shader compiled, drawn without one", UI_FX_NAMES[e])
 	}
 	glass.ok = ui_fx[.Panel].ok && ui_fx[.Blur].ok
+	fx_css_apply()
 	log_path := tjoin({app.exe_dir, "themes.log"})
 	if strings.builder_len(log) == 0 {
 		if os.exists(log_path) do _ = os.remove(log_path)
 		return
 	}
-	_ = os.write_entire_file(log_path, transmute([]u8)fmt.tprintf("UI shaders \"%s\":\n%s", name, strings.to_string(log)))
-	if failed > 0 do set_status("UI shaders: %d file(s) of \"%s\" failed, using default (see themes.log)", failed, name)
+	_ = os.write_entire_file(log_path, transmute([]u8)fmt.tprintf("UI shaders \"%s\":\n%s", main_name, strings.to_string(log)))
+	if failed > 0 do set_status("UI shaders: %d file(s) of \"%s\" failed, using default (see themes.log)", failed, main_name)
 }
 
 // Begins drawing with element e's shader and sets the shared uniforms (rect follows the swipe
@@ -741,6 +777,15 @@ fx_begin :: proc(e: Ui_Fx, r: rl.Rectangle, tint, glow, params: [4]f32) -> bool 
 	rl.SetShaderValue(sh, fx.loc[.Warn], &warn, .VEC4)
 	rl.SetShaderValue(sh, fx.loc[.Time], &t, .FLOAT)
 	if glass.w > 0 && fx.loc[.Backdrop] >= 0 do rl.SetShaderValueTexture(sh, fx.loc[.Backdrop], glass.layers[glass.source].texture)
+	ink := color_vec4(COL_TEXT, 1)
+	paper := color_vec4(COL_BG, 1)
+	mouse := rl.GetMousePosition()
+	rl.SetShaderValue(sh, fx.loc[.Ink], &ink, .VEC4)
+	rl.SetShaderValue(sh, fx.loc[.Paper], &paper, .VEC4)
+	rl.SetShaderValue(sh, fx.loc[.Mouse], &mouse, .VEC2)
+	if fx.loc[.Opts] >= 0 && fx.src >= 0 && fx.src < len(fx_state.themes) {
+		rl.SetShaderValueV(sh, fx.loc[.Opts], &fx_state.themes[fx.src].vals, .FLOAT, FX_MAX_OPTS)
+	}
 	return true
 }
 

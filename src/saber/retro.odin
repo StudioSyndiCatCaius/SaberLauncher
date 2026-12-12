@@ -163,11 +163,25 @@ wii_pad_device :: proc(g: ^Game) -> string {
 	return WII_PAD_DEFAULT
 }
 
+// A core option. Cores on the v1 / v2 options API also give a description, labels for the values,
+// a default and (v2) the category it belongs to; SET_VARIABLES cores give only desc + values.
 Retro_Option :: struct {
-	key:     cstring,
-	desc:    string, // shown in the emulation menu
-	values:  [dynamic]cstring,
-	current: int,
+	key:      cstring,
+	desc:     string, // shown in the emulation menu
+	desc_cat: string, // v2: shorter label used inside its category ("" = desc)
+	info:     string, // longer help text
+	category: string, // v2 category key ("" = none)
+	values:   [dynamic]cstring,
+	labels:   [dynamic]string, // shown for each value ("" = the value itself)
+	default:  int,
+	current:  int,
+	hidden:   bool, // SET_CORE_OPTIONS_DISPLAY
+}
+
+Retro_Option_Category :: struct {
+	key:  string,
+	desc: string,
+	info: string,
 }
 
 Retro :: struct {
@@ -185,8 +199,12 @@ Retro :: struct {
 	has_tex:         bool,
 
 	options:         [dynamic]Retro_Option,
+	categories:      [dynamic]Retro_Option_Category, // core options v2
 	options_dirty:   bool,
-	overrides:       map[string]string,
+	options_display_cb: proc "c" () -> bool, // SET_CORE_OPTIONS_UPDATE_DISPLAY_CALLBACK
+	overrides:       map[string]string, // every layer (retro_load_overrides)
+	base_overrides:  map[string]string, // the same without the game's own (Game Settings) layer
+	dolphin_textures: bool, // the game has Dolphin texture packs on: custom textures forced on
 
 	disk:            Disk_Control,
 	has_disk:        bool,
@@ -298,6 +316,7 @@ retro_audio_close :: proc() {
 	}
 	sync.atomic_store(&raudio.read_pos, 0)
 	sync.atomic_store(&raudio.write_pos, 0)
+	retro_stretch_reset()
 }
 
 retro_audio_buffered :: proc() -> u64 {
@@ -306,9 +325,19 @@ retro_audio_buffered :: proc() -> u64 {
 
 retro_audio_push :: proc(data: [^]i16, frames: int) {
 	if !raudio.ok || frames <= 0 do return
-	if emu.speed != EMU_SPEED_DEFAULT do return // slow motion / fast forward: silent, paced by the clock
 	if retro.boot_skip do return
+	speed := emu_speed()
+	normal := speed == 1 || retro_free_running()
+	if !normal && !emu_speed_sound() do return // muted: paced by the clock instead
 	raudio.produced = true
+	if normal {
+		retro_ring_write(data, frames)
+	} else {
+		retro_stretch_push(data, frames, speed)
+	}
+}
+
+retro_ring_write :: proc(data: [^]i16, frames: int) {
 	w := sync.atomic_load_explicit(&raudio.write_pos, .Relaxed)
 	r := sync.atomic_load_explicit(&raudio.read_pos, .Acquire)
 	limit := u64(RING_FRAMES)
@@ -322,6 +351,84 @@ retro_audio_push :: proc(data: [^]i16, frames: int) {
 		w += 1
 	}
 	sync.atomic_store_explicit(&raudio.write_pos, w, .Release)
+}
+
+// ---------------------------------------------------------------------------
+// Time-stretch (WSOLA): slow motion and fast forward keep their sound at its normal pitch.
+// The core's audio is cut into short grains read `speed` grains apart (overlapping in slow
+// motion, skipping in fast forward); each grain starts where the input best continues the
+// previous one (searched over STRETCH_SEEK_SEC) and fades in over its tail, so the output
+// runs at real time. The audio ring then paces emulation at `speed` as usual.
+
+STRETCH_GRAIN_SEC :: 0.025
+STRETCH_FADE_SEC :: 0.006
+STRETCH_SEEK_SEC :: 0.004
+
+Retro_Stretch :: struct {
+	input: [dynamic]i16, // stereo frames not consumed yet
+	pos:   f64,          // nominal start of the next grain, in frames into input
+	tail:  [dynamic]i16, // the frames right after the last grain: the next one fades in over them
+}
+
+rstretch: Retro_Stretch
+
+retro_stretch_reset :: proc() {
+	clear(&rstretch.input)
+	clear(&rstretch.tail)
+	rstretch.pos = 0
+}
+
+retro_stretch_push :: proc(data: [^]i16, frames: int, speed: f64) {
+	append(&rstretch.input, ..data[:frames * 2])
+	grain := max(int(raudio.rate * STRETCH_GRAIN_SEC), 64)
+	fade := max(int(raudio.rate * STRETCH_FADE_SEC), 16)
+	seek := max(int(raudio.rate * STRETCH_SEEK_SEC), 8)
+	out := make([]i16, grain * 2, context.temp_allocator)
+	for {
+		have := len(rstretch.input) / 2
+		nominal := int(rstretch.pos)
+		if nominal + seek + grain + fade > have do break
+		start := nominal
+		has_tail := len(rstretch.tail) == fade * 2
+		if has_tail {
+			// the offset whose opening best matches the tail (mono dot product, every other sample)
+			best_score := min(f64)
+			for k := max(0, nominal - seek); k <= nominal + seek; k += 2 {
+				score: f64
+				for i := 0; i < fade; i += 2 {
+					a := f64(i32(rstretch.tail[i * 2]) + i32(rstretch.tail[i * 2 + 1]))
+					b := f64(i32(rstretch.input[(k + i) * 2]) + i32(rstretch.input[(k + i) * 2 + 1]))
+					score += a * b
+				}
+				if score > best_score {
+					best_score = score
+					start = k
+				}
+			}
+		}
+		src := rstretch.input[start * 2:]
+		for i in 0 ..< grain {
+			l, r := f32(src[i * 2]), f32(src[i * 2 + 1])
+			if has_tail && i < fade {
+				t := (f32(i) + 0.5) / f32(fade)
+				l = f32(rstretch.tail[i * 2]) * (1 - t) + l * t
+				r = f32(rstretch.tail[i * 2 + 1]) * (1 - t) + r * t
+			}
+			out[i * 2 + 0] = i16(clamp(l, -32768, 32767))
+			out[i * 2 + 1] = i16(clamp(r, -32768, 32767))
+		}
+		resize(&rstretch.tail, fade * 2)
+		copy(rstretch.tail[:], src[grain * 2:(grain + fade) * 2])
+		retro_ring_write(raw_data(out), grain)
+		rstretch.pos += f64(grain) * speed
+	}
+	// forget input no grain can reach any more
+	if drop := min(int(rstretch.pos) - seek, len(rstretch.input) / 2); drop > 0 {
+		n := len(rstretch.input) - drop * 2
+		copy(rstretch.input[:n], rstretch.input[drop * 2:])
+		resize(&rstretch.input, n)
+		rstretch.pos -= f64(drop)
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -462,9 +569,13 @@ retro_dir :: proc(parts: ..string) -> string {
 	return tjoin(all[:])
 }
 
-// The core picked in the emulation menu wins; otherwise the first installed candidate.
-find_retro_core :: proc(p: Retro_Platform) -> (string, bool) {
+// The game's own core (its Game Settings), then the one picked for the console in the emulation
+// menu; otherwise the first installed candidate.
+find_retro_core :: proc(p: Retro_Platform, game_core := "") -> (string, bool) {
 	emu_init()
+	if game_core != "" {
+		if path, found := emu_core_installed(game_core); found do return path, true
+	}
 	if pref, ok := emu.cores[RETRO_PLATFORM_DIR[p]]; ok {
 		if path, found := emu_core_installed(pref); found do return path, true
 	}
@@ -485,7 +596,7 @@ retro_play :: proc(g: ^Game) -> (ok: bool, err: string) {
 		_, _, why := dc_prepare(g) // only explains why it can't play
 		return false, why
 	}
-	core_path, has_core := find_retro_core(g.platform)
+	core_path, has_core := find_retro_core(g.platform, emu_game_core_of(g))
 	if !has_core {
 		return false, fmt.tprintf("No %s core: put %s in APP\\libretro\\cores", RETRO_PLATFORM_NAME[g.platform], platforms.core_file_name(RETRO_CORES[g.platform][0]))
 	}
@@ -540,7 +651,7 @@ retro_play :: proc(g: ^Game) -> (ok: bool, err: string) {
 	retro.assets_dir_c = strings.clone_to_cstring(retro_dir())
 	retro.core_path_c = strings.clone_to_cstring(core_path)
 	save_key, cart := retro_save_key(g)
-	emu_game_begin(g, save_key)
+	emu_game_begin(g, running = true)
 	defer emu_game_end()
 	switch {
 	case cart:             retro.sram_path = path_join({saves, fmt.tprintf("%s.srm", save_key)})
@@ -554,9 +665,9 @@ retro_play :: proc(g: ^Game) -> (ok: bool, err: string) {
 	// the game's preconfig.lua (gamedata.odin): its core options go into the overrides below
 	gamedata_begin(g, "retroarch", filepath.base(core_path), "")
 	defer gamedata_end()
-	retro_load_overrides()
 	// Dolphin texture packs among the game's mods (mods_wii.odin): linked in, custom textures on
-	if dolphin_texture_mods(g) do retro_set_override("dolphin_load_custom_textures", "enabled")
+	retro.dolphin_textures = dolphin_texture_mods(g)
+	retro_load_overrides()
 	defer retro_free()
 
 	platforms.net_sockets_init()
@@ -627,6 +738,7 @@ retro_play :: proc(g: ^Game) -> (ok: bool, err: string) {
 
 	theme_pause_for_game()
 	if !splash.active do sfx_start()
+	emu.vals[.Speed] = EMU_SPEED_NORMAL // speed is per session
 	retro_audio_open(retro.av.timing.sample_rate)
 	rl.SetTargetFPS(0) // paced by audio + vsync instead
 	guide_reset()
@@ -688,18 +800,12 @@ game_suspended :: proc(g: ^Game) -> bool {
 
 retro_free :: proc() {
 	if retro.has_tex do rl.UnloadTexture(retro.tex)
-	for &o in retro.options {
-		delete(o.key)
-		delete(o.desc)
-		for v in o.values do delete(v)
-		delete(o.values)
-	}
+	retro_options_clear()
 	delete(retro.options)
-	for k, v in retro.overrides {
-		delete(k)
-		delete(v)
-	}
+	delete(retro.categories)
+	retro_clear_overrides()
 	delete(retro.overrides)
+	delete(retro.base_overrides)
 	delete(retro.frame)
 	delete(retro.single_samples)
 	delete(retro.sram_snapshot)
@@ -735,10 +841,12 @@ retro_run_loop :: proc(g: ^Game) {
 		}
 
 		if retro.disc_letter != 0 do retro_watch_disc()
+		retro_speed_hotkey()
 		retro_update_input()
 		retro_boot_skip_check()
 		mods_frame()
 		retro_run_frame()
+		retro_fast_forward(&next_frame)
 		if !resume_checked {
 			// after one frame: some cores can't take a state straight after load_game
 			resume_checked = true
@@ -849,7 +957,8 @@ retro_run_frame :: proc() {
 	if retro.frame_time_cb.callback != nil {
 		now := time.tick_now()
 		usec := retro.frame_time_cb.reference
-		if retro.has_run && !retro.boot_skip do usec = i64(time.tick_diff(retro.last_run, now) / time.Microsecond)
+		// away from normal speed the core is told every frame took its usual time
+		if retro.has_run && !retro.boot_skip && emu_get(.Speed) == EMU_SPEED_NORMAL do usec = i64(time.tick_diff(retro.last_run, now) / time.Microsecond)
 		retro.last_run = now
 		retro.frame_time_cb.callback(usec)
 	}
@@ -870,10 +979,58 @@ retro_free_running :: proc() -> bool {
 	return boot_platform == .PS3
 }
 
+// The audio ring is the clock (the core made sound this frame and runs on Saber's clock).
+retro_audio_paced :: proc() -> bool {
+	return raudio.ok && raudio.produced && !retro_free_running()
+}
+
+retro_display_hz :: proc() -> f64 {
+	hz := rl.GetMonitorRefreshRate(rl.GetCurrentMonitor())
+	return hz >= 24 ? f64(hz) : 60
+}
+
+FF_MAX_FRAMES :: 16 // core frames per drawn frame at most
+
+// Fast forward: after the drawn frame's own core frame, runs more until the audio ring is back
+// at the latency target (or, without sound, until the clock is caught up), within most of one
+// display refresh. vsync then shows only the last one. Without this the speed was capped at the
+// display's refresh rate.
+retro_fast_forward :: proc(next_frame: ^time.Tick) {
+	speed := emu_speed()
+	if speed <= 1 || retro.boot_skip || retro_free_running() do return
+	fps := retro.av.timing.fps > 0 ? retro.av.timing.fps : 60
+	period := time.Duration(f64(time.Second) / (fps * speed))
+	budget := time.Duration(0.8 * f64(time.Second) / retro_display_hz())
+	target := u64(raudio.rate * emu_audio_target_sec())
+	start := time.tick_now()
+	for _ in 1 ..< FF_MAX_FRAMES {
+		if time.tick_since(start) >= budget do break
+		if retro_audio_paced() {
+			if retro_audio_buffered() >= target do break
+		} else {
+			// retro_pace counts this drawn frame's slot; run another only when the one after is due
+			if time.tick_diff(time.tick_add(next_frame^, period), time.tick_now()) < 0 do break
+			next_frame^ = time.tick_add(next_frame^, period)
+		}
+		mods_frame()
+		retro_run_frame()
+	}
+}
+
+// F3 in-game: normal speed <-> fast forward (unless F3 is bound to a button).
+retro_speed_hotkey :: proc() {
+	if !rl.IsKeyPressed(.F3) || retro_free_running() do return
+	for row in emu_controls().binds do for b in row do if b.kind == .Key && rl.KeyboardKey(b.code) == .F3 do return
+	emu_speed_toggle()
+	retro_osd("%s", emu_speed_text(emu_get(.Speed)))
+}
+
 retro_pace :: proc(next_frame: ^time.Tick) {
-	if raudio.ok && raudio.produced && !retro_free_running() {
-		// Audio-driven: wait until the device has drained down to the target latency.
+	if retro_audio_paced() {
+		// Audio-driven: wait until the device has drained down to the target latency. In fast
+		// forward, grains arrive in chunks: allow one refresh more so vsync isn't missed.
 		target := u64(raudio.rate * emu_audio_target_sec())
+		if emu_speed() > 1 do target += u64(raudio.rate / retro_display_hz())
 		start := time.tick_now()
 		for retro_audio_buffered() > target && time.tick_since(start) < 100 * time.Millisecond do platforms.sleep_ms(1)
 		next_frame^ = time.tick_now()
@@ -1001,9 +1158,10 @@ emu_filter_tex: u32 // texture the current smoothing mode was applied to
 emu_filter_smooth: bool
 
 emu_apply_filter :: proc(tex: rl.Texture2D) {
-	if emu_filter_tex == tex.id && emu_filter_smooth == emu.smooth do return
-	rl.SetTextureFilter(tex, emu.smooth ? .BILINEAR : .POINT)
-	emu_filter_tex, emu_filter_smooth = tex.id, emu.smooth
+	smooth := emu_get(.Smooth) != 0
+	if emu_filter_tex == tex.id && emu_filter_smooth == smooth do return
+	rl.SetTextureFilter(tex, smooth ? .BILINEAR : .POINT)
+	emu_filter_tex, emu_filter_smooth = tex.id, smooth
 }
 
 // The current frame (software or hardware-rendered) and where it goes on a w x h screen.
@@ -1016,7 +1174,8 @@ retro_frame_layout :: proc(w, h: f32, integer_scale := true) -> (tex: rl.Texture
 	}
 	aspect := retro.av.geometry.aspect_ratio
 	if aspect <= 0 do aspect = f32(retro.frame_w) / f32(retro.frame_h)
-	switch emu.aspect {
+	shape := Emu_Aspect(emu_get(.Aspect))
+	switch shape {
 	case .Four_Three: aspect = 4.0 / 3
 	case .Sixteen_Nine: aspect = 16.0 / 9
 	case .Stretch: aspect = w / h
@@ -1028,7 +1187,7 @@ retro_frame_layout :: proc(w, h: f32, integer_scale := true) -> (tex: rl.Texture
 		dw = w
 		dh = dw / aspect
 	}
-	if integer_scale && emu.integer_scale && emu.aspect != .Stretch {
+	if integer_scale && emu_get(.Integer) != 0 && shape != .Stretch {
 		// largest whole multiple of the source height that still fits
 		if sh := abs(src.height); sh > 0 {
 			if k := f32(int(min(dh / sh, dw / (sh * aspect)))); k >= 1 {
@@ -1045,10 +1204,10 @@ retro_draw_frame :: proc(w, h: f32, tint: rl.Color) {
 	if !ok do return
 	emu_apply_filter(tex)
 	rl.DrawTexturePro(tex, src, dst, {}, 0, tint)
-	if emu.scanlines > 0 {
+	if scan := emu_get(.Scanlines); scan > 0 {
 		lines := int(abs(src.height))
 		if pitch := dst.height / f32(max(lines, 1)); pitch >= 2 {
-			col := rl.Color{0, 0, 0, emu.scanlines == 1 ? 55 : 120}
+			col := rl.Color{0, 0, 0, scan == 1 ? 55 : 120}
 			for i in 0 ..< lines do rl.DrawRectangleRec({dst.x, dst.y + f32(i) * pitch + pitch * 0.5, dst.width, pitch * 0.5}, col)
 		}
 	}
@@ -1060,7 +1219,23 @@ retro_osd :: proc(format: string, args: ..any) {
 }
 
 retro_draw_osd :: proc(w, h: f32) {
-	if emu.show_fps {
+	if v := emu_get(.Speed); v != EMU_SPEED_NORMAL && !retro_free_running() {
+		// top left: >> 3x (fast forward) or || 0.5x (slow motion)
+		label := emu_speed_short(v)
+		tw := measure_t(label, 18)
+		r := rl.Rectangle{16, 16, tw + 64, 34}
+		rl.DrawRectangleRounded(r, 0.4, 8, {0, 0, 0, 170})
+		cy := r.y + r.height * 0.5
+		if v > EMU_SPEED_NORMAL {
+			draw_triangle_dir(r.x + 18, cy, 14, .Right, COL_ACCENT)
+			draw_triangle_dir(r.x + 28, cy, 14, .Right, COL_ACCENT)
+		} else {
+			rl.DrawRectangleRec({r.x + 13, cy - 7, 3, 14}, COL_ACCENT)
+			draw_triangle_dir(r.x + 26, cy, 14, .Right, COL_ACCENT)
+		}
+		draw_t(label, r.x + 44, r.y + 8, 18, rl.WHITE)
+	}
+	if emu_get(.Show_FPS) != 0 {
 		label := fmt.tprintf("%d FPS", rl.GetFPS())
 		tw := measure_t(label, 18)
 		rl.DrawRectangleRounded({w - tw - 40, 16, tw + 24, 34}, 0.4, 8, {0, 0, 0, 170})
@@ -1187,7 +1362,8 @@ retro_pause_menu :: proc(g: ^Game) {
 	sfx_click()
 	app.pause_sel = 0
 	app.pause_t = 0
-	sub := emu.speed != EMU_SPEED_DEFAULT ? retro_speed_label() : g.tags
+	sub := g.tags
+	speeds := !retro_free_running() // RPCS3 runs on its own clock
 	items := retro_pause_items()
 	labels := make([]string, len(items))
 	defer delete(labels)
@@ -1222,15 +1398,13 @@ retro_pause_menu :: proc(g: ^Game) {
 			app.pause_sel = emu_item // Y: straight to Emulation Settings
 			input.confirm = true
 		}
-		// LB / RB: slower / faster (slow motion, normal, fast forward), same setting as Emulation speed
-		if !first && (input.menu_l || input.menu_r) {
-			if next := clamp(emu.speed + (input.menu_r ? 1 : -1), 0, len(EMU_SPEEDS) - 1); next != emu.speed {
-				emu.speed = next
-				retro.has_run = false
-				emu_save()
+		// LB / RB: slower / faster (slow motion, normal, fast forward), the strip under the menu
+		if !first && speeds && (input.menu_l || input.menu_r) {
+			idx := emu_speed_index(emu.vals[.Speed])
+			if next := clamp(idx + (input.menu_r ? 1 : -1), 0, len(EMU_SPEEDS) - 1); next != idx {
+				emu_speed_set(EMU_SPEEDS[next])
 				sfx_click()
 			}
-			sub = retro_speed_label()
 		}
 		if input.confirm {
 			switch items[app.pause_sel] {
@@ -1297,18 +1471,69 @@ retro_pause_menu :: proc(g: ^Game) {
 			draw_t("Quicksave", r.x + 12, r.y + 12, 16, COL_MUTED)
 			draw_texture_contain(thumb, {r.x + 12, r.y + 44, tw, tw * 0.75})
 		}
-		draw_hints(w, h, []Hint{{"A", "Select"}, {"Y", "Settings"}, {"LB / RB", "Speed"}, {"B", "Resume"}})
+		if speeds && app.pause_t > 0.5 {
+			// under draw_modal_menu's panel, or over it when that doesn't fit
+			ph := 104 + f32(len(labels)) * 64 + 14
+			sh: f32 = 92
+			sy := h * 0.5 + ph * 0.5 + 18
+			if sy + sh > h - FOOTER_H do sy = max(8, h * 0.5 - ph * 0.5 - 18 - sh)
+			if pick := retro_draw_speed_strip(w, sy, sh, app.pause_t); pick >= 0 {
+				emu_speed_set(EMU_SPEEDS[pick])
+				sfx_click()
+			}
+		}
+		if speeds {
+			draw_hints(w, h, []Hint{{"A", "Select"}, {"Y", "Settings"}, {"LB / RB", "Speed"}, {"B", "Resume"}})
+		} else {
+			draw_hints(w, h, []Hint{{"A", "Select"}, {"Y", "Settings"}, {"B", "Resume"}})
+		}
 		retro_overlay_end()
 		first = false
 	}
 }
 
-// Static buffer: the overlay loop frees the temp allocator every frame.
-retro_speed_label :: proc() -> string {
-	@(static) buf: [48]u8
-	v := EMU_SPEEDS[emu.speed]
-	kind := v < 100 ? "Slow motion" : v > 100 ? "Fast forward" : "Normal speed"
-	return fmt.bprintf(buf[:], "%s (%d%%)", kind, v)
+// The pause menu's speed strip: every EMU_SPEEDS step, the current one lit. Returns the step
+// clicked this frame, else -1.
+retro_draw_speed_strip :: proc(w, y, height, t: f32) -> int {
+	n := len(EMU_SPEEDS)
+	sw := min(w - PAD * 2, 820)
+	r := rl.Rectangle{(w - sw) * 0.5, y, sw, height}
+	draw_panel(r, false, with_alpha(COL_PANEL_SOLID, u8(244 * t)))
+	cur := emu_speed_index(emu.vals[.Speed])
+	v := EMU_SPEEDS[cur]
+	draw_t("SPEED", r.x + 22, r.y + 14, 13, COL_ACCENT)
+	label := emu_speed_text(v)
+	if v != EMU_SPEED_NORMAL && !emu_speed_sound() do label = fmt.tprintf("%s  ·  muted", label)
+	draw_t_right(label, r.x + r.width - 22, r.y + 12, 16, v == EMU_SPEED_NORMAL ? COL_MUTED : COL_TEXT)
+
+	gx := r.x + 22
+	gw := draw_glyph("LB", gx, r.y + 62)
+	rx := r.x + r.width - 22 - (measure_t("RB", 12) + 16)
+	draw_glyph("RB", rx, r.y + 62)
+	x0 := gx + gw + 12
+	span := rx - 12 - x0
+	gap: f32 = 6
+	pw := (span - gap * f32(n - 1)) / f32(n)
+	hit := -1
+	for speed, i in EMU_SPEEDS {
+		p := rl.Rectangle{x0 + f32(i) * (pw + gap), r.y + 48, pw, 28}
+		hovered := mouse_over(p, true)
+		switch {
+		case i == cur:
+			draw_glass(p, 14, mix_color(COL_PANEL_HI, COL_ACCENT, 0.6), 0.6, COL_ACCENT, 0.6, refract = 4)
+		case hovered:
+			rl.DrawRectangleRounded(p, 1, 8, with_alpha(COL_TINT, 34))
+		case:
+			rl.DrawRectangleRounded(p, 1, 8, with_alpha(COL_TINT, speed == EMU_SPEED_NORMAL ? 26 : 12))
+		}
+		if speed == EMU_SPEED_NORMAL && i != cur do rl.DrawRectangleRoundedLinesEx(p, 1, 8, 1, with_alpha(COL_TINT, 60))
+		draw_t_center(emu_speed_short(speed), p.x + p.width * 0.5, p.y + 7, 13, i == cur || hovered ? COL_TEXT : COL_MUTED)
+		if hovered {
+			hover_enter(fmt.tprintf("speed-%d", i))
+			if rl.IsMouseButtonPressed(.LEFT) && i != cur do hit = i
+		}
+	}
+	return hit
 }
 
 // ---------------------------------------------------------------------------
@@ -1800,12 +2025,16 @@ retro_sram_autosave :: proc() {
 // ---------------------------------------------------------------------------
 // Core options
 
-retro_set_override :: proc(k, v: string) {
-	if old_k, old_v := delete_key(&retro.overrides, k); old_k != "" {
-		delete(old_k)
-		delete(old_v)
+retro_set_override :: proc(k, v: string, game_layer := false) {
+	put :: proc(m: ^map[string]string, k, v: string) {
+		if old_k, old_v := delete_key(m, k); old_k != "" {
+			delete(old_k)
+			delete(old_v)
+		}
+		m[strings.clone(k)] = strings.clone(v)
 	}
-	retro.overrides[strings.clone(k)] = strings.clone(v)
+	put(&retro.overrides, k, v)
+	if !game_layer do put(&retro.base_overrides, k, v)
 }
 
 retro_clear_overrides :: proc() {
@@ -1814,10 +2043,16 @@ retro_clear_overrides :: proc() {
 		delete(v)
 	}
 	clear(&retro.overrides)
+	for k, v in retro.base_overrides {
+		delete(k)
+		delete(v)
+	}
+	clear(&retro.base_overrides)
 }
 
 // Defaults, then options.ini, then whatever was chosen in the emulation menu, then the running game's
-// own (its preconfig.lua, gamedata.odin).
+// own (its preconfig.lua, gamedata.odin), then the game's own choices in the emulation menu (Game
+// Settings: retro.base_overrides leaves those out, for the menu's All Games view).
 retro_load_overrides :: proc() {
 	emu_init()
 	for d in RETRO_OPTION_DEFAULTS do retro_set_override(d[0], d[1])
@@ -1828,6 +2063,22 @@ retro_load_overrides :: proc() {
 	}
 	for k, v in emu.core_opts do retro_set_override(k, v)
 	for k, v in gamedata.core_opts do retro_set_override(k, v)
+	if retro.dolphin_textures do retro_set_override("dolphin_load_custom_textures", "enabled")
+	if emu_game.active do for k, v in emu_game.core_opts do retro_set_override(k, v, game_layer = true)
+}
+
+// Rebuilds the overrides after the menu changed a layer, re-picks every option and tells the core.
+retro_refresh_options :: proc() {
+	retro_clear_overrides()
+	retro_load_overrides()
+	for &o in retro.options do retro_pick_override(&o)
+	retro.options_dirty = true
+	retro_options_update_display()
+}
+
+// Lets the core show / hide options that depend on others (SET_CORE_OPTIONS_UPDATE_DISPLAY_CALLBACK).
+retro_options_update_display :: proc() {
+	if retro.options_display_cb != nil do retro.options_display_cb()
 }
 
 retro_option_matches :: proc(have, want: string) -> bool {
@@ -1838,16 +2089,48 @@ retro_option_matches :: proc(have, want: string) -> bool {
 	return false
 }
 
-// Selects the value an override asks for, else the core's default (the first one).
-retro_pick_override :: proc(opt: ^Retro_Option) {
-	opt.current = 0
-	if want, ok := retro.overrides[string(opt.key)]; ok {
-		for v, idx in opt.values do if retro_option_matches(string(v), want) do opt.current = idx
+// The value `overrides` asks for, else the core's default.
+retro_option_pick_from :: proc(opt: ^Retro_Option, overrides: ^map[string]string) -> int {
+	if want, ok := overrides[string(opt.key)]; ok {
+		for v, idx in opt.values do if retro_option_matches(string(v), want) do return idx
 	}
+	return opt.default
+}
+
+// Selects the value an override asks for, else the core's default.
+retro_pick_override :: proc(opt: ^Retro_Option) {
+	opt.current = retro_option_pick_from(opt, &retro.overrides)
+}
+
+// The value the option has for every game (without the running game's own choice).
+retro_option_base :: proc(opt: ^Retro_Option) -> int {
+	return retro_option_pick_from(opt, &retro.base_overrides)
+}
+
+retro_options_clear :: proc() {
+	for &o in retro.options {
+		delete(o.key)
+		delete(o.desc)
+		delete(o.desc_cat)
+		delete(o.info)
+		delete(o.category)
+		for v in o.values do delete(v)
+		delete(o.values)
+		for l in o.labels do delete(l)
+		delete(o.labels)
+	}
+	clear(&retro.options)
+	for c in retro.categories {
+		delete(c.key)
+		delete(c.desc)
+		delete(c.info)
+	}
+	clear(&retro.categories)
 }
 
 // RETRO_ENVIRONMENT_SET_VARIABLES entries: "Description; default|b|c".
 retro_set_variables :: proc(vars: [^]Retro_Variable) {
+	retro_options_clear()
 	for i := 0; vars[i].key != nil; i += 1 {
 		key := string(vars[i].key)
 		spec := string(vars[i].value)
@@ -1856,10 +2139,128 @@ retro_set_variables :: proc(vars: [^]Retro_Variable) {
 			opt.desc = strings.clone(spec[:semi])
 			spec = spec[semi + 2:]
 		}
-		for v in strings.split_iterator(&spec, "|") do append(&opt.values, strings.clone_to_cstring(v))
-		if len(opt.values) == 0 do append(&opt.values, strings.clone_to_cstring(""))
+		for v in strings.split_iterator(&spec, "|") {
+			append(&opt.values, strings.clone_to_cstring(v))
+			append(&opt.labels, "")
+		}
+		if len(opt.values) == 0 {
+			append(&opt.values, strings.clone_to_cstring(""))
+			append(&opt.labels, "")
+		}
 		retro_pick_override(&opt)
 		append(&retro.options, opt)
+	}
+}
+
+// --- core options v1 / v2 (libretro.h retro_core_option_definition / _v2_definition) ---------
+
+RETRO_NUM_CORE_OPTION_VALUES_MAX :: 128
+
+Core_Option_Value :: struct {
+	value: cstring,
+	label: cstring,
+}
+
+Core_Option_Def :: struct {
+	key:           cstring,
+	desc:          cstring,
+	info:          cstring,
+	values:        [RETRO_NUM_CORE_OPTION_VALUES_MAX]Core_Option_Value,
+	default_value: cstring,
+}
+
+Core_Options_Intl :: struct {
+	us:    [^]Core_Option_Def,
+	local: [^]Core_Option_Def,
+}
+
+Core_Option_Category :: struct {
+	key:  cstring,
+	desc: cstring,
+	info: cstring,
+}
+
+Core_Option_Def_V2 :: struct {
+	key:              cstring,
+	desc:             cstring,
+	desc_categorized: cstring,
+	info:             cstring,
+	info_categorized: cstring,
+	category_key:     cstring,
+	values:           [RETRO_NUM_CORE_OPTION_VALUES_MAX]Core_Option_Value,
+	default_value:    cstring,
+}
+
+Core_Options_V2 :: struct {
+	categories:  [^]Core_Option_Category,
+	definitions: [^]Core_Option_Def_V2,
+}
+
+Core_Options_V2_Intl :: struct {
+	us:    ^Core_Options_V2,
+	local: ^Core_Options_V2,
+}
+
+Core_Option_Display :: struct {
+	key:     cstring,
+	visible: bool,
+}
+
+Core_Options_Update_Display :: struct {
+	callback: proc "c" () -> bool,
+}
+
+@(private = "file")
+cstr_clone :: proc(s: cstring) -> string {
+	return s == nil ? "" : strings.clone(string(s))
+}
+
+@(private = "file")
+retro_option_add :: proc(key, desc, desc_cat, info, category: cstring, values: ^[RETRO_NUM_CORE_OPTION_VALUES_MAX]Core_Option_Value, default_value: cstring) {
+	opt := Retro_Option {
+		key      = strings.clone_to_cstring(string(key)),
+		desc     = cstr_clone(desc),
+		desc_cat = cstr_clone(desc_cat),
+		info     = cstr_clone(info),
+		category = cstr_clone(category),
+	}
+	for v in values {
+		if v.value == nil do break
+		if default_value != nil && string(v.value) == string(default_value) do opt.default = len(opt.values)
+		append(&opt.values, strings.clone_to_cstring(string(v.value)))
+		append(&opt.labels, cstr_clone(v.label))
+	}
+	if len(opt.values) == 0 {
+		append(&opt.values, strings.clone_to_cstring(""))
+		append(&opt.labels, "")
+	}
+	retro_pick_override(&opt)
+	append(&retro.options, opt)
+}
+
+retro_set_options_v1 :: proc(defs: [^]Core_Option_Def) {
+	retro_options_clear()
+	if defs == nil do return
+	for i := 0; defs[i].key != nil; i += 1 {
+		d := &defs[i]
+		retro_option_add(d.key, d.desc, nil, d.info, nil, &d.values, d.default_value)
+	}
+}
+
+retro_set_options_v2 :: proc(opts: ^Core_Options_V2) {
+	retro_options_clear()
+	if opts == nil do return
+	if opts.categories != nil {
+		for i := 0; opts.categories[i].key != nil; i += 1 {
+			c := &opts.categories[i]
+			append(&retro.categories, Retro_Option_Category{key = cstr_clone(c.key), desc = cstr_clone(c.desc), info = cstr_clone(c.info)})
+		}
+	}
+	if opts.definitions == nil do return
+	for i := 0; opts.definitions[i].key != nil; i += 1 {
+		d := &opts.definitions[i]
+		info := d.info_categorized != nil ? d.info_categorized : d.info
+		retro_option_add(d.key, d.desc, d.desc_categorized, info, d.category_key, &d.values, d.default_value)
 	}
 }
 
@@ -1919,8 +2320,24 @@ retro_environment :: proc "c" (cmd: c.uint, data: rawptr) -> bool {
 	case ENV_GET_VARIABLE_UPDATE:
 		(^bool)(data)^ = retro.options_dirty
 		retro.options_dirty = false
-	case ENV_GET_CORE_OPTIONS_VERSION: (^c.uint)(data)^ = 0 // makes cores fall back to SET_VARIABLES
-	case ENV_SET_CORE_OPTIONS_DISPLAY, ENV_SET_CORE_OPTIONS_UPDATE_DISPLAY_CB:
+	case ENV_GET_CORE_OPTIONS_VERSION: (^c.uint)(data)^ = 2 // categories, labels, help text, defaults
+	case ENV_SET_CORE_OPTIONS:
+		retro_set_options_v1(([^]Core_Option_Def)(data))
+	case ENV_SET_CORE_OPTIONS_INTL:
+		if data != nil do retro_set_options_v1((^Core_Options_Intl)(data).us)
+	case ENV_SET_CORE_OPTIONS_V2:
+		retro_set_options_v2((^Core_Options_V2)(data))
+		return true // true = the frontend shows categories
+	case ENV_SET_CORE_OPTIONS_V2_INTL:
+		if data != nil do retro_set_options_v2((^Core_Options_V2_Intl)(data).us)
+		return true
+	case ENV_SET_CORE_OPTIONS_DISPLAY:
+		if data == nil do return true
+		d := (^Core_Option_Display)(data)
+		if d.key == nil do return false
+		if opt := retro_option(d.key); opt != nil do opt.hidden = !d.visible
+	case ENV_SET_CORE_OPTIONS_UPDATE_DISPLAY_CB:
+		retro.options_display_cb = data == nil ? nil : (^Core_Options_Update_Display)(data).callback
 	case ENV_SET_DISK_CONTROL_INTERFACE:
 		retro.disk = {}
 		mem.copy(&retro.disk, data, 7 * size_of(rawptr))
@@ -2125,6 +2542,8 @@ ENV_GET_FASTFORWARDING                    :: 49 | RETRO_ENVIRONMENT_EXPERIMENTAL
 ENV_GET_TARGET_REFRESH_RATE               :: 50 | RETRO_ENVIRONMENT_EXPERIMENTAL
 ENV_GET_INPUT_BITMASKS                    :: 51 | RETRO_ENVIRONMENT_EXPERIMENTAL
 ENV_GET_CORE_OPTIONS_VERSION              :: 52
+ENV_SET_CORE_OPTIONS                      :: 53
+ENV_SET_CORE_OPTIONS_INTL                 :: 54
 ENV_SET_CORE_OPTIONS_DISPLAY              :: 55
 ENV_GET_PREFERRED_HW_RENDER               :: 56
 ENV_GET_DISK_CONTROL_INTERFACE_VERSION    :: 57
@@ -2133,6 +2552,8 @@ ENV_GET_MESSAGE_INTERFACE_VERSION         :: 59
 ENV_SET_MESSAGE_EXT                       :: 60
 ENV_GET_INPUT_MAX_USERS                   :: 61
 ENV_SET_CONTENT_INFO_OVERRIDE             :: 65
+ENV_SET_CORE_OPTIONS_V2                   :: 67
+ENV_SET_CORE_OPTIONS_V2_INTL              :: 68
 ENV_SET_CORE_OPTIONS_UPDATE_DISPLAY_CB    :: 69
 ENV_SET_VARIABLE                          :: 70
 ENV_GET_THROTTLE_STATE                    :: 71 | RETRO_ENVIRONMENT_EXPERIMENTAL

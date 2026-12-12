@@ -1,0 +1,9 @@
+/* Neon: a sci-fi HUD. Tight chamfers, a darker room, underlined tabs, cards that zoom into the
+   reticle instead of lifting. See themes/README.md ("theme.css"). */
+
+:root { radius: 14px; blur: 1.4; refraction: 0.4; shadow: 0.6; }
+wallpaper { dim: 1.35; }
+header { tab-style: underline; logo: none; }
+heading { color: accent; font-size: 14px; }
+button { radius: pill; }            /* the shader turns pills into hexagons */
+card { padding: 6px; lift: 0; focus-scale: 1.06; tint: type; title-size: 16px; }

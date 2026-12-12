@@ -68,7 +68,7 @@ App :: struct {
 	settings_focus:  int,
 	dropdown_open:   bool,
 	dropdown_sel:    int,
-	dropdown_kind:   Dropdown_Kind,
+	dropdown_kind:   Settings_Row, // the Settings row whose value picker is open
 	pending_open:    Maybe([2]int), // {screen, item} clicked while drawing; opened by handle_app_input
 	dropdown_t:      f32,
 	slider_drag:     int, // id of the settings slider being dragged, 0 = none
@@ -157,6 +157,7 @@ main :: proc() {
 		scene_fade_update()
 		channels_update() // starts / stops channels (switches the scene), feeds channel music
 		style_update() // Style_Set requests (wallpaper / music / UI shaders / palette)
+		fx_watch_update() // UI shader reloads: requested, or theme files edited
 		scene_update()
 		if rl.IsKeyPressed(.F11) do rl.ToggleBorderlessWindowed()
 		input_poll()
@@ -490,6 +491,7 @@ handle_app_input :: proc() {
 	case drives_menu.open:     modal = drives_menu_input
 	case tabs_menu.open:       modal = tabs_menu_input
 	case bkg_picker.open:      modal = bkg_picker_input
+	case fxm.open:             modal = fx_menu_input
 	case app.dropdown_open:    modal, mouse = handle_dropdown_input, false
 	}
 	if modal != nil {
@@ -511,6 +513,7 @@ handle_app_input :: proc() {
 	case input.cancel && app.screen == .Library && lib_rail.focus:
 		lib_rail.focus = false // back to the grid
 		sfx_back()
+	case input.cancel && app.screen == .Settings && !settings_on_rail(): settings_rail_enter() // B: rows -> sections -> Home
 	case input.cancel:
 		if app.screen != home_tab() {
 			sfx_back()
@@ -529,7 +532,7 @@ handle_app_input :: proc() {
 		apps_toggle_page()
 	} else if input.extra && app.screen == .Library && len(app.library_games) > 0 {
 		lib_rail_toggle() // Y = platform filter rail; Rescan lives in the actions menu
-	} else if input.extra {
+	} else if input.extra && app.screen != .Settings { // Settings: Y = next section
 		rescan_all(drives_async = true)
 		set_status("Rescanned drives, library, movies and apps")
 		sfx_click()

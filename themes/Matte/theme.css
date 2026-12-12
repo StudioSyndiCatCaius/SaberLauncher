@@ -1,0 +1,9 @@
+/* Matte: flat paper. Small corners, no blur or bending, chunky padded cards that stay put,
+   plain tabs, ink-coloured headings. See themes/README.md ("theme.css"). */
+
+:root { radius: 6px; blur: 0; refraction: 0; shadow: 1; }
+wallpaper { dim: 0.8; }
+header { tab-style: plain; }
+heading { color: text; font-size: 17px; }
+button { radius: 6px; }
+card { padding: 10px; lift: 0; focus-scale: 1; tint: none; title-size: 16px; }

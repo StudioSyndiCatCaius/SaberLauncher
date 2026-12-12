@@ -225,15 +225,22 @@ PLATFORM_BANNER_KEYS := [Platform_Banner]string {
 	.Off    = "off",
 }
 
-// `img` is the picture as drawn (contain-fitted covers keep their own shape).
-draw_platform_ribbon :: proc(p: Retro_Platform, img: rl.Rectangle, alpha: f32, where_: Platform_Banner) {
+// `img` is the picture as drawn (contain-fitted covers keep their own shape); `radius` rounds the
+// band's outer corners to match art drawn with round corners.
+draw_platform_ribbon :: proc(p: Retro_Platform, img: rl.Rectangle, alpha: f32, where_: Platform_Banner, radius: f32 = 0) {
 	if where_ == .Off do return
 	st := platform_style(p)
 	h := clamp(img.height * 0.11, 16, 40)
 	if h > img.height * 0.3 do return
 	top := where_ == .Top
 	band := rl.Rectangle{img.x, top ? img.y : img.y + img.height - h, img.width, h}
-	rl.DrawRectangleRec(band, fade_color(st.color, alpha))
+	if rad := min(radius, h * 0.5); rad > 0.5 {
+		// round all four corners, then square the inner two off again
+		rl.DrawRectangleRounded(band, roundness(band, rad), 8, fade_color(st.color, alpha))
+		rl.DrawRectangleRec({band.x, top ? band.y + h * 0.5 : band.y, band.width, h * 0.5}, fade_color(st.color, alpha))
+	} else {
+		rl.DrawRectangleRec(band, fade_color(st.color, alpha))
+	}
 	edge := fade_color(rl.Color{255, 255, 255, 70}, alpha)
 	ey := top ? band.y + band.height : band.y
 	rl.DrawLineEx({band.x, ey}, {band.x + band.width, ey}, 1, edge)

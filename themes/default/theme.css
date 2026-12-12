@@ -1,0 +1,42 @@
+/* Liquid Glass (default): Saber's built-in look. Every property Saber reads, at its default
+   value, so this doubles as the reference. See themes/README.md ("theme.css"). */
+
+:root {
+	radius: 18px;      /* corners of panels, cards, buttons, dialogs */
+	blur: 1;           /* backdrop blur behind panes (0 = sharp) */
+	refraction: 1;     /* how far glass bends what's behind its rims (params.w scale) */
+	shadow: 1;         /* shadow strength under panels and cards */
+}
+
+wallpaper {
+	dim: 1;            /* the shading over the wallpaper (0 = none, 2 = twice as dark) */
+}
+
+header {
+	tab-style: lens;   /* lens | underline | plain: what marks the active tab */
+	logo: bar;         /* bar | none: the accent bar left of SABER */
+}
+
+heading {
+	color: accent;     /* accent | text | muted: section titles (SETTINGS, INSERTED ...) */
+	font-size: 15px;
+}
+
+panel {
+	radius: 18px;      /* defaults to :root radius */
+}
+
+button {
+	radius: pill;      /* pill | <px> */
+}
+
+card {
+	radius: 18px;      /* defaults to :root radius */
+	padding: 8px;      /* the art's inset; 0 = art fills the card */
+	title: inside;     /* inside | below */
+	text-align: left;  /* left | center */
+	title-size: 17px;
+	tint: type;        /* type | none: colour game cards by how they run */
+	lift: 6px;         /* how far the focused card rises */
+	focus-scale: 1;    /* how much the focused card grows (1 .. 1.2) */
+}

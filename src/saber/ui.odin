@@ -14,7 +14,7 @@ import "consoles"
 HEADER_H :: 84
 FOOTER_H :: 56
 PAD :: 40
-RADIUS :: 18
+RADIUS: f32 = 18 // corner radius of panels / dialogs: the shader theme's theme.css (:root radius, ui_css)
 TITLE_STRIP :: 40
 
 // ---------------------------------------------------------------------------
@@ -28,7 +28,9 @@ roundness :: proc(r: rl.Rectangle, px: f32) -> f32 {
 // A glass pane. `fill`'s alpha fades it (dialogs animating in); a near-opaque
 // fill frosts it more, for panels that carry a lot of text.
 // `tint` (a != 0) colours the glass itself, e.g. a game card's type (CARD_KIND_COL).
-draw_panel :: proc(r: rl.Rectangle, hi: bool, fill := rl.Color{}, fx := Ui_Fx.Panel, tint := rl.Color{}) {
+draw_panel :: proc(r: rl.Rectangle, hi: bool, fill := rl.Color{}, fx := Ui_Fx.Panel, tint := rl.Color{}, radius: f32 = -1) {
+	// theme.css: card { radius } for cards, panel { radius } for the rest
+	RADIUS := radius >= 0 ? radius : fx == .Card ? ui_css.card_radius : ui_css.panel_radius
 	fill := fill.a == 0 ? COL_PANEL : fill
 	alpha := clamp(f32(fill.a) / 190, 0, 1)
 	frost := (ui_theme_light ? f32(0.42) : f32(0.30)) + 0.22 * clamp((f32(fill.a) - 196) / 48, 0, 1)
@@ -46,7 +48,8 @@ draw_panel :: proc(r: rl.Rectangle, hi: bool, fill := rl.Color{}, fx := Ui_Fx.Pa
 }
 
 // Theme focus.glsl; without it, pulsing accent outlines.
-draw_focus_ring :: proc(r: rl.Rectangle) {
+draw_focus_ring :: proc(r: rl.Rectangle, radius: f32 = -1) {
+	RADIUS := radius >= 0 ? radius : RADIUS
 	if fx_begin(.Focus, r, {}, color_vec4(COL_ACCENT, 1), {RADIUS, 1, fx_light(), 0}) {
 		fx_quad(r)
 		return
@@ -105,9 +108,9 @@ ui_button :: proc(id: string, r: rl.Rectangle, label: string, focused := false, 
 	frost: f32 = modal ? 0.5 : 0
 	refract: f32 = modal ? 2 : 8
 	if hot {
-		draw_glass(r, r.height * 0.5, mix_color(COL_PANEL_HI, COL_ACCENT, 0.25), 0.35 + frost, COL_ACCENT, 0.7, refract = refract, fx = .Button)
+		draw_glass(r, button_radius(r.height), mix_color(COL_PANEL_HI, COL_ACCENT, 0.25), 0.35 + frost, COL_ACCENT, 0.7, refract = refract, fx = .Button)
 	} else {
-		draw_glass(r, r.height * 0.5, modal ? COL_PANEL_SOLID : COL_PANEL, 0.22 + frost, refract = refract, fx = .Button)
+		draw_glass(r, button_radius(r.height), modal ? COL_PANEL_SOLID : COL_PANEL, 0.22 + frost, refract = refract, fx = .Button)
 	}
 	col := hot ? COL_TEXT : COL_MUTED
 	cx := r.x + r.width * 0.5
@@ -368,8 +371,8 @@ draw_header :: proc(w: f32) {
 	draw_soft_shadow({0, 0, w, HEADER_H}, 0, 0.8)
 	draw_glass({-60, -60, w + 120, HEADER_H + 60}, 0, COL_PANEL_SOLID, ui_theme_light ? 0.40 : 0.28, refract = 10, fx = .Bar)
 
-	rl.DrawRectangleRounded({PAD, 28, 4, 28}, 1, 4, COL_ACCENT)
-	draw_t("SABER", PAD + 16, 24, 32, COL_TEXT)
+	if ui_css.logo_bar do rl.DrawRectangleRounded({PAD, 28, 4, 28}, 1, 4, COL_ACCENT)
+	draw_t("SABER", ui_css.logo_bar ? PAD + 16 : PAD, 24, 32, COL_TEXT)
 
 	labels := make([dynamic]string, context.temp_allocator)
 	screens := make([dynamic]Screen, context.temp_allocator)
@@ -395,8 +398,15 @@ draw_tab_row :: proc(labels: []string, active: int, cx, ty: f32, lens_x, lens_w:
 	total += gap * f32(max(len(labels) - 1, 0))
 	x := cx - total * 0.5
 	if lens_w^ > 0 {
-		lens := rl.Rectangle{lens_x^ - 18, ty - 10, lens_w^ + 36, size + 20}
-		draw_glass(lens, lens.height * 0.5, mix_color(COL_PANEL_HI, COL_ACCENT, 0.2), 0.25, COL_ACCENT, 0.45, refract = 10, fx = .Button)
+		// theme.css header { tab-style }: a glass lens, an accent underline or nothing
+		switch ui_css.tab_style {
+		case .Lens:
+			lens := rl.Rectangle{lens_x^ - 18, ty - 10, lens_w^ + 36, size + 20}
+			draw_glass(lens, button_radius(lens.height), mix_color(COL_PANEL_HI, COL_ACCENT, 0.2), 0.25, COL_ACCENT, 0.45, refract = 10, fx = .Button)
+		case .Underline:
+			rl.DrawRectangleRounded({lens_x^ - 2, ty + size + 9, lens_w^ + 4, 3}, 1, 4, COL_ACCENT)
+		case .Plain:
+		}
 	}
 	draw_glyph("LB", x - 64, ty + 9)
 	hit := -1
@@ -465,6 +475,7 @@ draw_footer :: proc(w, h: f32) {
 	case mods_menu.open: draw_hints(w, h, []Hint{{"A", mods_menu.tab == 0 ? "Toggle" : "Use Preset"}, {"LB / RB", "Tabs"}, {"B", "Back"}})
 	case drives_menu.open, tabs_menu.open: draw_hints(w, h, []Hint{{"A", "Toggle"}, {"B", "Done"}})
 	case app.dropdown_open: draw_hints(w, h, []Hint{{"A", "Choose"}, {"B", "Close"}})
+	case fxm.open: fx_menu_hints(w, h)
 	case app.screen == .Plugins && app.plugin_page == 1:
 		draw_hints(w, h, []Hint{{"A", store.sel[.Plugin] == 0 ? "Refresh" : "Download"}, {"B", "Plugins"}, {"Y", "Installed"}, {"LB / RB", "Menus"}})
 		return
@@ -488,7 +499,7 @@ draw_footer :: proc(w, h: f32) {
 		}
 	case app.screen == .Channels:
 		draw_hints(w, h, []Hint{{"A", "Open"}, {"B", "Home"}, {"Y", "Rescan"}, {"LB / RB", "Menus"}})
-	case app.screen == .Settings: draw_hints(w, h, []Hint{{"A", "Select"}, {"B", "Home"}, {"LB / RB", "Menus"}, {"SELECT", "Power"}})
+	case app.screen == .Settings: settings_draw_hints(w, h)
 	case app.screen == .Main:
 		draw_hints(w, h, []Hint{{"A", "Play"}, {"X", "Actions"}, {"Y", "Rescan"}, {"SELECT", "Options"}, {"LB / RB", "Menus"}, {"START", "Power"}})
 	case app.screen == .Library && lib_rail.focus:
@@ -503,8 +514,11 @@ draw_footer :: proc(w, h: f32) {
 }
 
 draw_heading :: proc(text: string, count: int, y: f32) {
-	draw_t(text, PAD, y, 15, COL_ACCENT)
-	if count >= 0 do draw_t(fmt.tprintf("%d", count), PAD + measure_t(text, 15) + 12, y, 15, COL_MUTED)
+	// theme.css heading { color; font-size }
+	size := ui_css.heading_size
+	col := ui_css.heading_color == .Text ? COL_TEXT : ui_css.heading_color == .Muted ? COL_MUTED : COL_ACCENT
+	draw_t(text, PAD, y + (15 - size) * 0.5, size, col)
+	if count >= 0 do draw_t(fmt.tprintf("%d", count), PAD + measure_t(text, size) + 12, y + (15 - size) * 0.5, size, COL_MUTED)
 }
 
 // ---------------------------------------------------------------------------
@@ -581,32 +595,52 @@ fade_color :: proc(c: rl.Color, a: f32) -> rl.Color {
 
 // `alpha` < 1 fades the whole card (Home cards appearing / vanishing).
 draw_card :: proc(c: Card, r: rl.Rectangle, hi: bool, title_size: f32 = 17, alpha: f32 = 1) {
+	// the shader theme's theme.css decides the card's layout (card { ... }, ui_css)
+	css := &ui_css
 	box := r
-	if hi do box.y -= 6
+	if hi && css.card_scale > 1 {
+		gw, gh := box.width * (css.card_scale - 1), box.height * (css.card_scale - 1)
+		box = {box.x - gw * 0.5, box.y - gh * 0.5, box.width + gw, box.height + gh}
+	}
+	if hi do box.y -= css.card_lift
+	RADIUS := css.card_radius
+	inset := css.card_padding
+	below := css.card_title_below
+	title_size := title_size * css.card_title_size / 17
+	pane := box // the glass: the whole card, or just the art when the title sits below it
+	if below do pane.height -= TITLE_STRIP
 	// game type: the glass is tinted (green PC, blue libretro, red external emulator) with a matching rim
-	kind_col := CARD_KIND_COL[c.kind]
+	kind_col := css.card_tint ? CARD_KIND_COL[c.kind] : rl.Color{}
 	if alpha < 1 {
-		draw_panel(box, hi, fade_color(hi ? COL_PANEL_HI : COL_PANEL, alpha), .Card, kind_col)
+		draw_panel(pane, hi, fade_color(hi ? COL_PANEL_HI : COL_PANEL, alpha), .Card, kind_col)
 	} else {
-		draw_panel(box, hi, fx = .Card, tint = kind_col)
+		draw_panel(pane, hi, fx = .Card, tint = kind_col)
 	}
-	if c.kind != .Other {
-		rl.DrawRectangleRoundedLinesEx(box, roundness(box, RADIUS), 10, hi ? 2 : 1.5, fade_color(with_alpha(kind_col, hi ? 190 : 130), alpha))
+	if c.kind != .Other && kind_col.a != 0 {
+		rl.DrawRectangleRoundedLinesEx(pane, roundness(pane, RADIUS), 10, hi ? 2 : 1.5, fade_color(with_alpha(kind_col, hi ? 190 : 130), alpha))
 	}
-	art := rl.Rectangle{box.x + 8, box.y + 8, box.width - 16, box.height - 16 - TITLE_STRIP}
+	art := rl.Rectangle{pane.x + inset, pane.y + inset, pane.width - inset * 2, pane.height - inset * 2 - (below ? 0 : TITLE_STRIP)}
+	art_r := max(RADIUS - inset, RADIUS * 0.25) // the art's corners follow the card's
 	if hi do splash_focus_art = art
 	tint := fade_color(rl.WHITE, alpha)
 	img := art // the picture as drawn
 	if c.has_tex && c.contain {
-		rl.DrawRectangleRounded(art, roundness(art, RADIUS - 4), 6, fade_color(with_alpha(COL_SHADE, 70), alpha))
+		rl.DrawRectangleRounded(art, roundness(art, art_r), 6, fade_color(with_alpha(COL_SHADE, 70), alpha))
 		img = draw_texture_contain(c.tex, art, tint)
+	} else if c.has_tex && inset < 6 {
+		channels_gpu_init() // the rounded-picture shader
+		draw_texture_rounded(c.tex, art, art_r, 1, tint) // corners show this close to the edge
 	} else if c.has_tex {
 		draw_texture_cover(c.tex, art, tint)
 	} else {
-		rl.DrawRectangleRounded(art, roundness(art, RADIUS - 4), 6, fade_color(with_alpha(COL_TINT, 8), alpha))
+		rl.DrawRectangleRounded(art, roundness(art, art_r), 6, fade_color(with_alpha(COL_TINT, 8), alpha))
 		draw_t_center(c.placeholder, art.x + art.width * 0.5, art.y + art.height * 0.5 - 8, 15, fade_color(COL_MUTED, alpha))
 	}
-	if c.ribbon do draw_platform_ribbon(c.platform, img, alpha, app.settings.platform_banner)
+	if inset < 6 && !hi {
+		// art up to the edge hides the pane's outline: a hairline over it keeps the card's shape
+		rl.DrawRectangleRoundedLinesEx(pane, roundness(pane, RADIUS), 10, 1, fade_color(with_alpha(COL_TINT, 30), alpha))
+	}
+	if c.ribbon do draw_platform_ribbon(c.platform, img, alpha, app.settings.platform_banner, c.has_tex && !c.contain && inset < 6 ? art_r : 0)
 	if c.disc != "" {
 		// disc number: a small dark chip in the top-left corner (bottom-left under a top-left banner)
 		size: f32 = 11
@@ -628,8 +662,16 @@ draw_card :: proc(c: Card, r: rl.Rectangle, hi: bool, title_size: f32 = 17, alph
 		draw_t_fit(text, pill.x + 8, pill.y + 5, tw, size, fade_color(rl.Color{16, 18, 24, 255}, alpha), false)
 		badge_y += 28
 	}
-	draw_t_fit(c.title, box.x + 14, box.y + box.height - TITLE_STRIP + 8, box.width - 28, title_size, fade_color(hi ? COL_TEXT : COL_MUTED, alpha), hi)
-	if hi && alpha > 0.98 do draw_focus_ring(box)
+	title_col := fade_color(hi ? COL_TEXT : COL_MUTED, alpha)
+	ty := box.y + box.height - TITLE_STRIP + (below ? 10 : 8)
+	tx, tw := box.x + 14, box.width - 28
+	if below do tx, tw = box.x + 4, box.width - 8
+	if css.card_center && measure_t(c.title, title_size) <= tw {
+		draw_t_center(c.title, box.x + box.width * 0.5, ty, title_size, title_col)
+	} else {
+		draw_t_fit(c.title, tx, ty, tw, title_size, title_col, hi)
+	}
+	if hi && alpha > 0.98 do draw_focus_ring(pane, RADIUS)
 }
 
 card_mouse :: proc(s: Screen, i: int, r: rl.Rectangle) {
@@ -929,7 +971,15 @@ grid_layout :: proc(s: Screen) -> Grid_Layout {
 	case .Movies: return {3, 0.5625}
 	case .Apps: return {4, 1}
 	}
-	return {4, 1.4}
+	return {5, 1.4} // GAMES: the slim info panel leaves room for a fifth column
+}
+
+// GAMES info panel width: slim, so the grid fits five columns. The rail widening squeezes it
+// down to LIB_DETAIL_MIN, then pushes it partly off the right edge instead.
+LIB_DETAIL_MIN :: 280
+
+lib_detail_w :: proc(w: f32) -> f32 {
+	return clamp(math.round(w * 0.235), 300, 470)
 }
 
 draw_grid_page :: proc(s: Screen, heading, empty: string, w, h: f32) {
@@ -958,11 +1008,12 @@ draw_grid_page :: proc(s: Screen, heading, empty: string, w, h: f32) {
 		lib_rail_update(rail)
 		push = lib_rail_extra()
 	}
-	left_w := math.round(w * (lib ? 0.64 : 0.6) + push)
+	left_w := lib ? w - PAD - 8 - lib_detail_w(w) + push : math.round(w * 0.6)
 	gx := lib ? PAD + LIB_RAIL_W + 18 + push : PAD
 	area := rl.Rectangle{gx, grid_top, left_w - gx - 16, bottom - grid_top}
 
 	detail := rl.Rectangle{left_w + 8, grid_top, w - left_w - 8 - PAD, area.height}
+	if lib do detail.width = max(detail.width, min(lib_detail_w(w), LIB_DETAIL_MIN)) // past the minimum it slides off
 	if n == 0 {
 		draw_t(empty, gx, grid_top + 8, 18, COL_MUTED)
 		draw_panel(detail, false)
@@ -1004,21 +1055,35 @@ draw_grid_page :: proc(s: Screen, heading, empty: string, w, h: f32) {
 	if lib do draw_lib_rail(rail)
 }
 
-// Right-hand info panel.
+// Right-hand info panel: a hero (logo over the dimmed box art, the 3DS banner, a movie's
+// thumbnail), the title, the platform, play stats as two tiles, a hairline-ruled details list,
+// and the actions pinned to the bottom: PLAY, and a "more" button that opens the actions menu.
+// Laid out for a slim panel (GAMES: lib_detail_w); `compact` tightens it further.
 draw_detail :: proc(s: Screen, i: int, r: rl.Rectangle) {
 	draw_panel(r, false, with_alpha(COL_PANEL_SOLID, 214))
-	x := r.x + 28
-	y := r.y + 28
-	iw := r.width - 56
+	compact := r.width < 360
+	p: f32 = compact ? 20 : 24
+	x := r.x + p
+	y := r.y + p
+	iw := r.width - p * 2
 	action := "PLAY"
+	has_menu := s != .Movies
 
-	kv :: proc(label, value: string, x: f32, y: ^f32, w: f32) {
-		if value == "" do return
-		draw_t(label, x, y^, 15, COL_MUTED)
-		draw_t_fit(value, x + 110, y^ - 1, w - 110, 17, COL_TEXT, false)
-		y^ += 30
+	// the bottom: mods card, then the buttons; the content above is clipped to what's left
+	btn_h: f32 = 54
+	btn_y := r.y + r.height - p - btn_h
+	foot := btn_y - 16
+	mods_on, mods_total: int
+	if s == .Library do mods_on, mods_total = game_mods(&app.library_games[i])
+	if mods_total > 0 do foot -= 64 + 12
+
+	rows := make([dynamic][2]string, 0, 16, context.temp_allocator) // the details list
+	row :: proc(rows: ^[dynamic][2]string, label, value: string) {
+		if strings.trim_space(value) != "" do append(rows, [2]string{label, value})
 	}
+	title_size: f32 = compact ? 24 : 28
 
+	push_clip({r.x, r.y, r.width, max(foot - r.y, 0)})
 	#partial switch s {
 	case .Library:
 		g := &app.library_games[i]
@@ -1026,86 +1091,216 @@ draw_detail :: proc(s: Screen, i: int, r: rl.Rectangle) {
 			// the 3DS banner, live; the icon tile until it's loaded
 			br := rl.Rectangle{x, y, iw, math.round(iw * 0.6)}
 			if !consoles.n3ds_banner_draw(g.rom_path, br, radius = RADIUS - 4) && g.has_box do draw_texture_cover(g.box, br, rl.WHITE)
-			y += br.height + 20
-		} else if g.has_logo do y += draw_texture_fit(g.logo, x, y, iw, 96) + 20
-		draw_t_fit(g.title, x, y, iw, 30, COL_TEXT, true)
-		y += 42
+			y += br.height + 18
+		} else if g.has_logo {
+			hero := rl.Rectangle{x, y, iw, math.round(min(iw * 0.5, r.height * 0.24))}
+			detail_hero(hero, g.box, g.has_box, platform_style(g.platform).color, true)
+			draw_texture_contain(g.logo, {hero.x + 18, hero.y + 14, hero.width - 36, hero.height - 28})
+			y += hero.height + 18
+		}
+		draw_t_fit(g.title, x, y, iw, title_size, COL_TEXT, true)
+		y += title_size + 14
+
 		if g.bios_dir == "" {
-			tw := platform_tile_w(g.platform, 30)
-			draw_platform_tile(g.platform, {x, y - 2, tw, 30})
-			draw_t_fit(platform_name(g.platform), x + tw + 12, y + 4, iw - tw - 12, 17, COL_TEXT, false)
-			y += 42
-		}
-		if g.tags != "" && !eq_fold(g.tags, platform_name(g.platform)) { // installs write tags = the platform name
+			// platform tile, its name, and the rest of the tags under it ("2004  ·  Disc 1 of 2")
+			th: f32 = 40
+			tw := platform_tile_w(g.platform, th)
+			draw_platform_tile(g.platform, {x, y, tw, th})
+			name := platform_name(g.platform)
+			rest := strings.trim_space(g.tags)
+			if eq_fold(rest, name) {
+				rest = ""
+			} else if strings.has_prefix(rest, name) {
+				rest = strings.trim_left(rest[len(name):], " ·")
+			}
+			tx, tww := x + tw + 12, iw - tw - 12
+			if rest != "" {
+				draw_t_fit(name, tx, y + 1, tww, 16, COL_TEXT, false)
+				draw_t_fit(rest, tx, y + 22, tww, 13, COL_MUTED, false)
+			} else {
+				draw_t_fit(name, tx, y + 11, tww, 16, COL_TEXT, false)
+			}
+			y += th + 20
+
+			// play stats
+			sh: f32 = 62
+			if g.date_last == "" && g.playtime_seconds == 0 {
+				detail_stat({x, y, iw, sh}, "Play time", "Not played yet", false)
+			} else {
+				hw := (iw - 10) * 0.5
+				detail_stat({x, y, hw, sh}, "Played", format_playtime(g.playtime_seconds), true)
+				detail_stat({x + hw + 10, y, hw, sh}, "Last played", g.date_last != "" ? friendly_date(g.date_last) : "—", true)
+			}
+			y += sh + 22
+		} else if g.tags != "" {
 			draw_t_fit(g.tags, x, y, iw, 16, COL_ACCENT, false)
-			y += 34
+			y += 32
 		}
-		kv("Played", format_playtime(g.playtime_seconds), x, &y, iw)
-		kv("Last", g.date_last, x, &y, iw)
-		kv("First", g.date_first, x, &y, iw)
-		kv("Source", g.from_drive ? g.drive_label : "Library", x, &y, iw)
-		for line in g.info do kv(line.label, line.value, x, &y, iw)
+
+		for line in g.info do row(&rows, line.label, line.value)
+		if g.date_first != "" do row(&rows, "First played", friendly_date(g.date_first))
+		row(&rows, "Source", g.from_drive ? g.drive_label : "Library")
 	case .Movies:
 		m := &app.movies[i]
-		if m.has_thumb do y += draw_texture_fit(m.thumb, x, y, iw, min(iw * 0.5625, r.height * 0.4)) + 20
-		draw_t_fit(m.title, x, y, iw, 30, COL_TEXT, true)
-		y += 46
-		kv("File", filepath.base(m.path), x, &y, iw)
+		if m.has_thumb {
+			hero := rl.Rectangle{x, y, iw, math.round(min(iw * 0.5625, r.height * 0.36))}
+			detail_hero(hero, m.thumb, true, COL_ACCENT, false)
+			y += hero.height + 18
+		}
+		draw_t_fit(m.title, x, y, iw, title_size, COL_TEXT, true)
+		y += title_size + 22
+		row(&rows, "File", filepath.base(m.path))
 		if movie_player_label != "" {
-			kv("Player", movie_player_label, x, &y, iw)
+			row(&rows, "Player", movie_player_label)
 		} else {
-			draw_t("No player found — install VLC", x, y, 16, COL_WARN)
+			detail_warn("No player found — install VLC", x, &y, iw)
 		}
 	case .Apps:
 		a := &app.shell_apps[i]
 		action = "OPEN"
-		if a.has_icon do y += draw_texture_fit(a.icon, x, y, iw, 110) + 20
-		draw_t_fit(a.title, x, y, iw, 30, COL_TEXT, true)
-		y += 46
+		if a.has_icon {
+			tile := rl.Rectangle{x, y, 84, 84}
+			rl.DrawRectangleRounded(tile, roundness(tile, 18), 8, with_alpha(COL_TINT, 10))
+			rl.DrawRectangleRoundedLinesEx(tile, roundness(tile, 18), 8, 1, COL_FAINT)
+			draw_texture_contain(a.icon, {tile.x + 12, tile.y + 12, tile.width - 24, tile.height - 24})
+			y += tile.height + 18
+		}
+		draw_t_fit(a.title, x, y, iw, title_size, COL_TEXT, true)
+		y += title_size + 22
 		if strings.trim_space(a.exe) == "" {
-			draw_t("No exe set in the .toml", x, y, 16, COL_WARN)
+			detail_warn("No exe set in the .toml", x, &y, iw)
 		} else {
-			kv("Program", filepath.base(a.exe), x, &y, iw)
-			kv("Args", strings.trim_space(a.args), x, &y, iw)
+			row(&rows, "Program", filepath.base(a.exe))
+			row(&rows, "Args", strings.trim_space(a.args))
 		}
 		if app_is_autostart(a) {
-			kv("Autostart", app.settings.launch_mode == .Standalone ? "On (needs Autorun or Shellrun)" : "On sign-in", x, &y, iw)
+			row(&rows, "Autostart", app.settings.launch_mode == .Standalone ? "On (needs Autorun or Shellrun)" : "On sign-in")
 		}
 	}
 
-	btn := rl.Rectangle{x, r.y + r.height - 28 - 52, min(iw, 240), 52}
-	if s == .Library {
-		if on, total := game_mods(&app.library_games[i]); total > 0 do draw_mods_notice({x, btn.y - 16 - 64, iw, 64}, on, total)
+	// the details list: label left, value right, hairlines between
+	if len(rows) > 0 {
+		draw_t("DETAILS", x, y, 12, COL_MUTED)
+		y += 22
+		for rw, k in rows {
+			if k > 0 do rl.DrawRectangleRec({x, y, iw, 1}, COL_FAINT)
+			lw := min(measure_t(rw[0], 14), iw * 0.42)
+			draw_t_fit(rw[0], x, y + 10, lw, 14, COL_MUTED, false)
+			vw := iw - lw - 16
+			draw_t_fit(rw[1], x + iw - min(measure_t(rw[1], 15), vw), y + 9, vw, 15, COL_TEXT, false)
+			y += 36
+		}
 	}
+	pop_clip()
+
+	if mods_total > 0 do draw_mods_notice({x, btn_y - 12 - 64, iw, 64}, mods_on, mods_total)
+
+	// PLAY fills the row; the square "more" button beside it opens the actions menu (X on a pad)
+	more_w: f32 = has_menu ? btn_h : 0
+	btn := rl.Rectangle{x, btn_y, iw - (has_menu ? more_w + 10 : 0), btn_h}
 	if ui_button(fmt.tprintf("detail-%d", int(s)), btn, "", true) do queue_activate(s, i)
-	gw := draw_glyph("A", btn.x + 18, btn.y + btn.height * 0.5)
-	draw_t(action, btn.x + 18 + gw + 12, btn.y + 16, 20, COL_TEXT)
+	label_w := 24 + 12 + measure_t(action, 20)
+	bx := btn.x + math.round((btn.width - label_w) * 0.5)
+	gw := draw_glyph("A", bx, btn.y + btn_h * 0.5)
+	draw_t(action, bx + gw + 12, btn.y + (btn_h - 20) * 0.5, 20, COL_TEXT)
+	if has_menu {
+		mr := rl.Rectangle{btn.x + btn.width + 10, btn_y, more_w, btn_h}
+		if ui_button(fmt.tprintf("detail-more-%d", int(s)), mr, "") {
+			if s == .Apps do app_menu_open(i)
+			else do game_menu_open(s, i)
+		}
+		c := rl.Vector2{mr.x + mr.width * 0.5, mr.y + mr.height * 0.5}
+		if input.using_pad {
+			draw_glyph("X", c.x - 12, c.y)
+		} else {
+			for k in -1 ..= 1 do rl.DrawCircleV({c.x + f32(k) * 8, c.y}, 2.6, COL_TEXT)
+		}
+	}
+}
+
+// The info panel's hero: a picture in a rounded frame, dimmed when a logo goes over it;
+// without one, a soft fill in `col`.
+detail_hero :: proc(r: rl.Rectangle, tex: rl.Texture2D, has_tex: bool, col: rl.Color, dim: bool) {
+	rad: f32 = 14
+	if has_tex {
+		channels_gpu_init() // the rounded-picture shader
+		draw_texture_rounded(tex, r, rad, 1, dim ? rl.Color{130, 130, 130, 255} : rl.WHITE)
+	} else {
+		fill := mix_color(COL_PANEL_HI, col, 0.4)
+		fill.a = 255
+		rl.DrawRectangleRounded(r, roundness(r, rad), 8, fill)
+	}
+	rl.DrawRectangleRoundedLinesEx(r, roundness(r, rad), 8, 1, with_alpha(COL_TINT, 34))
+}
+
+// A play-stat tile: a small caps label over the value.
+detail_stat :: proc(r: rl.Rectangle, label, value: string, strong: bool) {
+	rl.DrawRectangleRounded(r, roundness(r, 12), 8, with_alpha(COL_TINT, 10))
+	rl.DrawRectangleRoundedLinesEx(r, roundness(r, 12), 8, 1, COL_FAINT)
+	draw_t_fit(ascii_upper(label, context.temp_allocator), r.x + 14, r.y + 12, r.width - 28, 11, COL_MUTED, false)
+	draw_t_fit(value, r.x + 14, r.y + 31, r.width - 28, 17, strong ? COL_TEXT : COL_MUTED, false)
+}
+
+// A warning line in the info panel: a WARN dot and the text.
+detail_warn :: proc(text: string, x: f32, y: ^f32, w: f32) {
+	rl.DrawCircleV({x + 5, y^ + 9}, 4, COL_WARN)
+	draw_t_fit(text, x + 18, y^, w - 18, 16, COL_WARN, false)
+	y^ += 34
+}
+
+// "Today", "Yesterday", "3 days ago", "Mar 4" (this year) or "Mar 4, 2025" for an ISO date
+// ("2026-03-04", anything after the date ignored); other text comes back as it is.
+friendly_date :: proc(iso: string) -> string {
+	if len(iso) < 10 || iso[4] != '-' || iso[7] != '-' do return iso
+	y, m, d := atoi_or0(iso[0:4]), atoi_or0(iso[5:7]), atoi_or0(iso[8:10])
+	if y == 0 || m < 1 || m > 12 || d < 1 || d > 31 do return iso
+	day_number :: proc(y, m, d: int) -> int { // days since 1970-01-01 (civil calendar)
+		y := m <= 2 ? y - 1 : y
+		era := y / 400
+		yoe := y - era * 400
+		doy := (153 * ((m + 9) % 12) + 2) / 5 + d - 1
+		return era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468
+	}
+	ty, tm, td := time.date(time.now())
+	diff := day_number(ty, int(tm), td) - day_number(y, m, d)
+	switch {
+	case diff == 0: return "Today"
+	case diff == 1: return "Yesterday"
+	case diff > 1 && diff < 7: return fmt.tprintf("%d days ago", diff)
+	}
+	MONTHS := [12]string{"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"}
+	if y == ty do return fmt.tprintf("%s %d", MONTHS[m - 1], d)
+	return fmt.tprintf("%s %d, %d", MONTHS[m - 1], d, y)
 }
 
 // ---------------------------------------------------------------------------
 // Settings
 
 SETTINGS_LABELS := [Settings_Row]string {
-	.Ui_Theme    = "UI theme",
-	.Ui_Shaders  = "UI shaders",
-	.Wallpaper   = "Wallpaper",
-	.Wallpaper_Auto = "Wallpaper autochange",
-	.Music       = "Theme music",
-	.Music_Auto  = "Music autochange",
-	.Volume      = "Music volume",
+	.Ui_Theme          = "UI theme",
+	.Ui_Shaders        = "UI shaders",
+	.Shader_Options    = "Shader options",
+	.Font              = "Font",
+	.Wallpaper         = "Wallpaper",
 	.Wallpaper_Opacity = "Wallpaper opacity",
-	.Font        = "Font",
-	.Online_Mode = "Online Mode",
-	.Xbox_Button = "Xbox button opens",
-	.Ignored_Drives = "Ignored drives",
-	.Visible_Tabs = "Visible Tabs",
-	.Platform_Banner = "Platform banner",
-	.Emulation   = "Emulation",
-	.Save_States = "Save states",
-	.Launch_Mode = "Launch mode",
-	.Updates     = "Check for updates",
-	.Desktop     = "Desktop",
-	.Restart     = "Restart Saber",
+	.Wallpaper_Auto    = "Wallpaper autochange",
+	.Visible_Tabs      = "Visible tabs",
+	.Home_Per_Row      = "Home games per row",
+	.Banner_Backdrop   = "3DS banner backdrop",
+	.Platform_Banner   = "Platform banner",
+	.Music             = "Theme music",
+	.Volume            = "Music volume",
+	.Music_Auto        = "Music autochange",
+	.Emulation         = "Emulation settings",
+	.Save_States       = "Save states",
+	.Ignored_Drives    = "Ignored drives",
+	.Xbox_Button       = "Xbox button opens",
+	.Online_Mode       = "Online Mode",
+	.Updates           = "Check for updates",
+	.Launch_Mode       = "Launch mode",
+	.Startup_Programs  = "Sign-in programs",
+	.Desktop           = "Desktop",
+	.Restart           = "Restart Saber",
 }
 
 // Returns the index of a clicked option, or -1.
@@ -1163,6 +1358,9 @@ Menu_Icon :: enum u8 {
 	Disc,
 	Check,
 	Pointer,  // mouse arrow (virtual cursor)
+	Gamepad,
+	Speaker,
+	Chip,     // a processor (emulator cores)
 }
 
 // raylib culls clockwise triangles: wind them the way it wants.
@@ -1301,6 +1499,28 @@ draw_menu_icon :: proc(icon: Menu_Icon, c: rl.Vector2, r: f32, col: rl.Color) {
 		// arrow head pointing up-left, with its tail
 		icon_tri(p(c, r, -0.6, -0.95), p(c, r, -0.6, 0.55), p(c, r, 0.55, 0.2), col)
 		line(c, r, -0.05, 0.3, 0.4, 0.95, th * 1.3, col)
+	case .Gamepad:
+		rl.DrawRectangleRoundedLinesEx({c.x - r * 0.98, c.y - r * 0.55, r * 1.96, r * 1.15}, 0.6, 10, th, col)
+		line(c, r, -0.62, 0.02, -0.22, 0.02, th, col)
+		line(c, r, -0.42, -0.18, -0.42, 0.22, th, col)
+		rl.DrawCircleV(p(c, r, 0.32, 0.12), r * 0.13, col)
+		rl.DrawCircleV(p(c, r, 0.58, -0.12), r * 0.13, col)
+	case .Speaker:
+		fill(c, r, -0.9, -0.3, 0.38, 0.6, col)
+		icon_tri(p(c, r, -0.55, -0.3), p(c, r, 0.05, -0.85), p(c, r, 0.05, 0.85), col)
+		icon_tri(p(c, r, -0.55, -0.3), p(c, r, 0.05, 0.85), p(c, r, -0.55, 0.3), col)
+		rl.DrawRing(p(c, r, 0.05, 0), r * 0.45, r * 0.45 + th, -50, 50, 12, col)
+		rl.DrawRing(p(c, r, 0.05, 0), r * 0.82, r * 0.82 + th, -50, 50, 16, col)
+	case .Chip:
+		box(c, r, -0.6, -0.6, 1.2, 1.2, th, col, 0.2)
+		fill(c, r, -0.25, -0.25, 0.5, 0.5, col)
+		for k in 0 ..< 3 {
+			o := -0.35 + f32(k) * 0.35
+			line(c, r, o, -0.6, o, -0.95, th * 0.8, col)
+			line(c, r, o, 0.6, o, 0.95, th * 0.8, col)
+			line(c, r, -0.6, o, -0.95, o, th * 0.8, col)
+			line(c, r, 0.6, o, 0.95, o, th * 0.8, col)
+		}
 	}
 }
 
@@ -1533,7 +1753,7 @@ go_screen :: proc(next: Screen) {
 	app.screen = next
 	app.swipe_dir = f32(dir)
 	app.swipe_t = 0
-	app.dropdown_open = false
+	settings_tab_reset()
 	drives_menu.open = false
 	sfx_click()
 }
@@ -1915,8 +2135,9 @@ glass_capture_end :: proc(layer: Glass_Layer) {
 	rl.EndTextureMode()
 	glass_pass(glass.scene, glass.half, {})
 	glass_pass(glass.half, glass.ping, {})
-	tw := 1 / f32(glass.ping.texture.width)
-	th := 1 / f32(glass.ping.texture.height)
+	k := ui_css.blur // theme.css :root { blur } (0 = sharp: the passes only copy)
+	tw := k / f32(glass.ping.texture.width)
+	th := k / f32(glass.ping.texture.height)
 	glass_pass(glass.ping, glass.pong, {tw, 0})
 	glass_pass(glass.pong, glass.ping, {0, th})
 	glass_pass(glass.ping, glass.pong, {tw * 2, 0})
@@ -1957,6 +2178,7 @@ fx_quad :: proc(r: rl.Rectangle) {
 
 // Soft shadow (theme shadow.glsl); without it, a few widening, faint rounded rects.
 draw_soft_shadow :: proc(r: rl.Rectangle, radius: f32, alpha: f32) {
+	alpha := alpha * ui_css.shadow
 	if r.width <= 0 || r.height <= 0 || alpha <= 0.004 do return
 	if fx_begin(.Shadow, r, {}, {}, {min(radius, min(r.width, r.height) * 0.5), alpha, fx_light(), 0}) {
 		fx_quad(r)
@@ -1976,7 +2198,7 @@ draw_soft_shadow :: proc(r: rl.Rectangle, radius: f32, alpha: f32) {
 draw_glass :: proc(r: rl.Rectangle, radius: f32, tint: rl.Color, tint_amt: f32, glow := rl.Color{}, glow_amt: f32 = 0, alpha: f32 = 1, refract: f32 = 14, fx := Ui_Fx.Panel) {
 	if r.width <= 0 || r.height <= 0 || alpha <= 0.004 do return
 	radius := min(radius, min(r.width, r.height) * 0.5)
-	if glass.ok && glass.w > 0 && fx_begin(fx, r, color_vec4(tint, tint_amt), color_vec4(glow, glow_amt), {radius, alpha, fx_light(), refract}) {
+	if glass.ok && glass.w > 0 && fx_begin(fx, r, color_vec4(tint, tint_amt), color_vec4(glow, glow_amt), {radius, alpha, fx_light(), refract * ui_css.refraction}) {
 		rl.DrawRectangleRec({r.x - 1, r.y - 1, r.width + 2, r.height + 2}, rl.WHITE)
 		rl.EndShaderMode()
 		return

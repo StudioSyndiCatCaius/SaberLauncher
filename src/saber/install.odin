@@ -591,6 +591,7 @@ Game_Menu_Row :: enum {
 	Browse, // file explorer on the card's drive (fileexplorer.odin)
 	Mods, // the game's Mods menu (mods.odin), when APP/mods has any for it
 	Content, // a Switch game's updates / DLC: the Mods menu's UPDATES & DLC tab (switch_addons)
+	Settings, // Game Settings: the emulation menu on This Game (retro_menu.odin), for emulated games
 	Plugin, // a plugin's game_actions row (Game_Menu_Item.action)
 	Delete, // Library only: removes the game's folder / ROM file (press twice)
 	Rescan, // GAMES only: rescans drives, library, movies and apps (Y opens the platform rail there)
@@ -689,6 +690,7 @@ game_menu_rows :: proc(g: ^Game) -> []Game_Menu_Item {
 	if g.from_drive && g.drive_letter >= 'A' && g.drive_letter <= 'Z' do append(&rows, Game_Menu_Item{row = .Browse})
 	if game_menu.mods_total > 0 do append(&rows, Game_Menu_Item{row = .Mods})
 	if game_menu.content_total > 0 do append(&rows, Game_Menu_Item{row = .Content})
+	if g.bios_dir == "" && emu_game_key(g) != "" do append(&rows, Game_Menu_Item{row = .Settings})
 	for _, i in plugin_game_actions do append(&rows, Game_Menu_Item{row = .Plugin, action = i})
 	if game_deletable(g) do append(&rows, Game_Menu_Item{row = .Delete})
 	if game_menu.screen == .Library do append(&rows, Game_Menu_Item{row = .Rescan})
@@ -724,6 +726,7 @@ game_menu_label :: proc(g: ^Game, item: Game_Menu_Item) -> string {
 	case .Browse: return "Browse Files"
 	case .Mods: return fmt.tprintf("Mods  ·  %d of %d on", game_menu.mods_on, game_menu.mods_total)
 	case .Content: return fmt.tprintf("Updates & DLC  ·  %d of %d on", game_menu.content_on, game_menu.content_total)
+	case .Settings: return "Game Settings"
 	case .Plugin: return plugin_game_actions[item.action].name
 	case .Delete: return game_menu.del_armed ? "Press Again to Delete (can't be undone)" : "Delete from Library"
 	case .Rescan: return "Rescan Library"
@@ -741,6 +744,7 @@ game_menu_icon :: proc(item: Game_Menu_Item) -> Menu_Icon {
 	case .Browse:         return .Folder
 	case .Mods:           return .Mods
 	case .Content:        return .Install
+	case .Settings:       return .Settings
 	case .Plugin:         return .Plugin
 	case .Delete:         return .Delete
 	case .Rescan:         return .Restart
@@ -848,6 +852,9 @@ game_menu_choose :: proc(g: ^Game, item: Game_Menu_Item) {
 	case .Content:
 		game_menu.open = false
 		mods_menu_open(g, tab = MODS_TAB_CONTENT)
+	case .Settings:
+		game_menu.open = false
+		emu_open_game(g)
 	case .Plugin:
 		game_menu.open = false
 		sfx_click()
