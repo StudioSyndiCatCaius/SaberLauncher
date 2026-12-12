@@ -190,9 +190,9 @@ plugin_view_play_pending :: proc() -> bool {
 		return true
 	}
 	if plugin_rom_game.rom_path != "" do game_unload_art(&plugin_rom_game)
-	// as the library scan makes it (scan_rom_dir): a Switch dump's title ID from its name, and no
+	// as the library scan makes it (scan_rom_dir): a Switch dump's title ID (switch_info), and no
 	// hashing of an external emulator's multi-GB image
-	serial := plat == .SWITCH ? consoles.switch_title_id(fi.name) : ""
+	serial := plat == .SWITCH ? switch_info(fi).title_id : ""
 	plugin_rom_game = rom_game(fi, pview.name != "" ? pview.name : "Plugin", plat, serial, hash = !platform_external(plat))
 	game_load_art(&plugin_rom_game)
 	play_game(&plugin_rom_game)

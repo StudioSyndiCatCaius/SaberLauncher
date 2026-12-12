@@ -8,6 +8,7 @@ import "core:path/filepath"
 import "core:slice"
 import "core:strconv"
 import "core:strings"
+import "core:sync"
 import "core:time"
 import rl "vendor:raylib"
 import "platforms"
@@ -585,8 +586,12 @@ scan_rom_dir :: proc(out: ^[dynamic]Game, dir, label: string, found: ^int) {
 		platform, ok := consoles.rom_platform(ext)
 		if !ok do continue
 		if ext == ".md" && !consoles.md_has_sega_header(fi.fullpath) do continue // README.md etc.
-		serial := platform == .SWITCH ? consoles.switch_title_id(fi.name) : ""
-		if consoles.switch_addon_id(serial) do continue // an update / DLC beside its game: the emulator's (retro.md)
+		serial := ""
+		if platform == .SWITCH {
+			info := switch_info(fi)
+			if info.kind != .Game do continue // an update / DLC: listed in its game's Mods menu (switch_addons)
+			serial = info.title_id
+		}
 		append(out, rom_game(fi, label, platform, serial, hash = !platform_external(platform))) // multi-GB images: name only
 		found^ += 1
 	}
@@ -614,6 +619,156 @@ xbox_iso_game :: proc(fi: os.File_Info, label: string) -> (Game, bool) {
 		g.title = strings.clone(title)
 	}
 	return g, true
+}
+
+// ======== Switch updates / DLC ========
+
+// A Switch dump is the game, an update or a DLC (consoles.switch_file_info: the title ID in its name,
+// else the .nsp's own file table, else words in its name). Only games get a card; the updates / DLC
+// beside a game (its folder and the folders right below it) are its add-ons: listed in its Mods menu
+// (UPDATES & DLC tab, on / off per file, saved in APP/savedata/content/switch/<title id>.ini) and handed
+// to the emulator's app script as ctx.content (ext_emu_push_content), copied along by Install to
+// Library / Device (install_rom_names).
+
+Switch_Cached :: struct {
+	kind:     consoles.Switch_Kind,
+	title_id: string,
+	version:  int,
+}
+
+// "path|size|mtime" -> what the dump is, so rescans don't reopen .nsp files named without a title ID.
+// Drive scans run on a worker while the main thread opens menus: under switch_cache_lock.
+switch_cache: map[string]Switch_Cached
+switch_cache_lock: sync.Mutex
+
+switch_info :: proc(fi: os.File_Info) -> consoles.Switch_Info {
+	key := fmt.tprintf("%s|%d|%v", fi.fullpath, fi.size, fi.modification_time)
+	sync.mutex_lock(&switch_cache_lock)
+	defer sync.mutex_unlock(&switch_cache_lock)
+	if v, ok := switch_cache[key]; ok do return {v.kind, strings.clone(v.title_id, context.temp_allocator), v.version}
+	info := consoles.switch_file_info(fi.fullpath, fi.name)
+	switch_cache[strings.clone(key)] = {info.kind, strings.clone(info.title_id), info.version}
+	return info
+}
+
+Switch_Addon :: struct {
+	path:     string, // the file (temp)
+	rel:      string, // relative to the game's folder: "Game [..800].nsp", "Updates/Game v1.3.nsp" (temp)
+	name:     string, // file name: what the savedata lists (temp)
+	kind:     consoles.Switch_Kind,
+	title_id: string, // "" = not known (temp)
+	version:  int,    // -1 = not known
+	size:     i64,
+}
+
+// The update / DLC files of a Switch game (temp). One is the game's when its title ID belongs to the
+// game's; with either ID unknown, when its name starts with the game's or it sits in the game's own
+// folder next to no other game. `cached` = false on worker threads (no shared cache).
+switch_addons_of :: proc(rom, game_id: string, cached := true) -> []Switch_Addon {
+	out := make([dynamic]Switch_Addon, context.temp_allocator)
+	if rom == "" || os.is_dir(rom) do return out[:]
+	dir := filepath.dir(rom)
+	base := consoles.switch_base_id(game_id)
+	stem := consoles.switch_name_stem(filepath.base(rom))
+	others := 0 // other games in the game's own folder
+	Cand :: struct {
+		a:   Switch_Addon,
+		sub: bool, // in a folder below the game's
+	}
+	cands := make([dynamic]Cand, context.temp_allocator)
+	look :: proc(d, prefix, rom: string, cached, sub: bool, cands: ^[dynamic]Cand, others: ^int) {
+		entries, ok := list_dir(d)
+		if !ok do return
+		for fi in entries {
+			if fi.type == .Directory {
+				// one level down ("Updates", "DLC"...), never below a drive's root (other games' folders)
+				if !sub && fi.name != "_Saber" && !strings.has_suffix(fi.name, INSTALL_PART) && len(strings.trim_right(d, "\\/")) > 2 {
+					look(fi.fullpath, fi.name, rom, cached, true, cands, others)
+				}
+				continue
+			}
+			if p, is_rom := consoles.rom_platform(ascii_lower(filepath.ext(fi.name), context.temp_allocator)); !is_rom || p != .SWITCH do continue
+			if !sub && eq_fold(fi.name, filepath.base(rom)) do continue // the game itself
+			info := cached ? switch_info(fi) : consoles.switch_file_info(fi.fullpath, fi.name)
+			if info.kind == .Game {
+				if !sub do others^ += 1
+				continue
+			}
+			append(cands, Cand{{
+				path = fi.fullpath, rel = prefix == "" ? fi.name : tjoin({prefix, fi.name}), name = fi.name,
+				kind = info.kind, title_id = info.title_id, version = info.version, size = fi.size,
+			}, sub})
+		}
+	}
+	look(dir, "", rom, cached, false, &cands, &others)
+	for c in cands {
+		mine: bool
+		if base != "" && c.a.title_id != "" {
+			mine = eq_fold(consoles.switch_base_id(c.a.title_id), base)
+		} else {
+			s := consoles.switch_name_stem(c.a.name)
+			mine = (stem != "" && strings.has_prefix(s, stem)) || (!c.sub && others == 0)
+		}
+		if mine do append(&out, c.a)
+	}
+	slice.sort_by(out[:], proc(a, b: Switch_Addon) -> bool {
+		if a.kind != b.kind do return a.kind < b.kind
+		if a.version != b.version do return a.version > b.version // newest update first
+		return ascii_lower(a.name, context.temp_allocator) < ascii_lower(b.name, context.temp_allocator)
+	})
+	return out[:]
+}
+
+switch_addons :: proc(g: ^Game) -> []Switch_Addon {
+	if g.platform != .SWITCH do return nil
+	return switch_addons_of(g.rom_path, g.disc_serial)
+}
+
+// Where a game's add-on choices live (temp): APP/savedata/content/<platform>/<title id or ROM name>.ini,
+// `off=<file name>` lines (read with mods_state_load).
+content_state_path :: proc(g: ^Game) -> string {
+	key := consoles.switch_base_id(g.disc_serial)
+	if key == "" do key = install_name(strings.trim_suffix(filepath.base(g.rom_path), filepath.ext(g.rom_path)))
+	return tjoin({app.exe_dir, "savedata", "content", RETRO_PLATFORM_DIR[g.platform], fmt.tprintf("%s.ini", key)})
+}
+
+// Add-ons on / in total (the actions menu's "Updates & DLC" row).
+content_count :: proc(g: ^Game) -> (on, total: int) {
+	addons := switch_addons(g)
+	if len(addons) == 0 do return
+	off, _ := mods_state_load(content_state_path(g))
+	for a in addons {
+		total += 1
+		if !mods_name_in(off[:], a.name) do on += 1
+	}
+	return
+}
+
+// ctx.content for the emulator's preconfig: the game's updates / DLC, {path (absolute), file, kind
+// ("update" | "dlc"), title_id, version (nil = not known), on}, so the script hands the emulator the
+// "on" ones only (Eden: its disabled add-ons list). Left out when the game has none.
+ext_emu_push_content :: proc(L: ^lua_State, g: ^Game) {
+	addons := switch_addons(g)
+	if len(addons) == 0 do return
+	off, _ := mods_state_load(content_state_path(g))
+	lua_createtable(L, c.int(len(addons)), 0)
+	for a, i in addons {
+		full, _ := filepath.abs(a.path, context.temp_allocator)
+		full, _ = strings.replace_all(full, "/", "\\", context.temp_allocator)
+		lua_createtable(L, 0, 6)
+		push_field(L, "path", full)
+		push_field(L, "file", a.name)
+		push_field(L, "kind", a.kind == .Update ? "update" : "dlc")
+		push_field(L, "title_id", a.title_id)
+		if a.version >= 0 {
+			lua_pushinteger(L, i64(a.version))
+			lua_setfield(L, -2, "version")
+		}
+		lua_pushboolean(L, mods_name_in(off[:], a.name) ? 0 : 1)
+		lua_setfield(L, -2, "on")
+		lua_rawseti(L, -2, i64(i + 1))
+	}
+	lua_setfield(L, -2, "content")
 }
 
 // ======== PS Vita ========
@@ -1406,6 +1561,7 @@ app_script_push_ctx :: proc(L: ^lua_State, exe: string, g: ^Game) {
 		push_field(L, "title", g.title)
 		push_field(L, "serial", g.disc_serial)
 		ext_emu_push_mods(L, g)
+		ext_emu_push_content(L, g)
 	}
 }
 

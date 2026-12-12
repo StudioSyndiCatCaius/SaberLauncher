@@ -1,6 +1,7 @@
 package flasher
 
 import "core:c"
+import "core:strings"
 
 // Minimal Lua 5.4 bindings against the static lib built by lua/build_lua.bat
 // (vendor:lua only ships a DLL on Windows, which would break the single-exe build).
@@ -50,6 +51,40 @@ foreign liblua {
 	lua_error :: proc(L: ^lua_State) -> c.int ---
 	luaL_checklstring :: proc(L: ^lua_State, arg: c.int, l: ^c.size_t) -> cstring ---
 	luaL_traceback :: proc(L, L1: ^lua_State, msg: cstring, level: c.int) ---
+	lua_next :: proc(L: ^lua_State, idx: c.int) -> c.int ---
+	lua_rawlen :: proc(L: ^lua_State, idx: c.int) -> u64 ---
+	lua_rawseti :: proc(L: ^lua_State, idx: c.int, n: i64) ---
+	lua_absindex :: proc(L: ^lua_State, idx: c.int) -> c.int ---
+	lua_isinteger :: proc(L: ^lua_State, idx: c.int) -> c.int ---
+	lua_tointegerx :: proc(L: ^lua_State, idx: c.int, isnum: ^c.int) -> i64 ---
+	lua_pushlstring :: proc(L: ^lua_State, s: [^]u8, len: c.size_t) -> cstring ---
+	lua_rotate :: proc(L: ^lua_State, idx, n: c.int) ---
+}
+
+lua_push_str :: proc(L: ^lua_State, s: string) {
+	lua_pushlstring(L, raw_data(s), c.size_t(len(s)))
+}
+
+// t[k] = v for the table at idx (relative indices are fine).
+lua_set_str :: proc(L: ^lua_State, idx: c.int, k: cstring, v: string) {
+	t := lua_absindex(L, idx)
+	lua_push_str(L, v)
+	lua_setfield(L, t, k)
+}
+
+// String field of the table at idx ("" when missing or not a string/number).
+lua_field_str :: proc(L: ^lua_State, idx: c.int, k: cstring, allocator := context.allocator) -> string {
+	t := lua_absindex(L, idx)
+	tp := lua_getfield(L, t, k)
+	defer lua_pop(L, 1)
+	if tp != LUA_TSTRING && tp != LUA_TNUMBER do return ""
+	return strings.clone(lua_string(L, -1), allocator)
+}
+
+lua_field_type :: proc(L: ^lua_State, idx: c.int, k: cstring) -> c.int {
+	tp := lua_getfield(L, idx, k)
+	lua_pop(L, 1)
+	return tp
 }
 
 lua_pop :: proc(L: ^lua_State, n: c.int) {

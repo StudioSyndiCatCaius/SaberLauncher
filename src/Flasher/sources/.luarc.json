@@ -1,0 +1,35 @@
+{
+  "runtime.version": "Lua 5.4",
+  "diagnostics.globals": [
+    "Http_Get",
+    "Http_Post",
+    "Json_Decode",
+    "Json_Encode",
+    "Url_Encode",
+    "Open_Url",
+    "Log",
+    "Status",
+    "Prop",
+    "Prop_Set",
+    "Dir_List",
+    "File_Read",
+    "File_Exists",
+    "Dir_Exists",
+    "Ini_Read",
+    "Path_Join",
+    "Env",
+    "Reg_Read",
+    "Reg_Keys",
+    "Cache_Read",
+    "Cache_Write",
+    "APP_DIR",
+    "SOURCE_ID"
+  ],
+  "diagnostics.disable": [
+    "unused-local"
+  ],
+  "runtime.path": [
+    "?.lua",
+    "lib/?.lua"
+  ]
+}

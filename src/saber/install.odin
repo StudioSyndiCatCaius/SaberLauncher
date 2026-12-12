@@ -19,6 +19,7 @@ import "consoles"
 //   PS2 / PSP disc       games_roms/<ps2|psp>/<Title>/<serial>.iso
 //   burned DC CD-R       games_roms/dc/<Title>/trackNN.bin + disc.cue
 //   ROM / disc image     games_roms/<platform>/<file>   (a .cue brings the files it lists)
+//   Switch game + add-ons  games_roms/switch/<Title>/<files>   (its updates / DLC come along)
 //   _Saber game          games/<folder>   (or games_roms/<platform>/<folder> when it has rom=)
 //
 // Discs get _Saber/saber.ini with platform=, serial=, rom= (+ mod= for burned discs), which
@@ -104,7 +105,10 @@ install_dest :: proc(g: ^Game, kind: Install_Kind) -> string {
 		// a burned (modded) disc never lands on top of the original's copy
 		if g.mod_name != "" do name = fmt.tprintf("%s (%s)", name, install_name(g.mod_name))
 		return tjoin({app.roms_dir, RETRO_PLATFORM_DIR[g.platform], name})
-	case .Rom: return tjoin({app.roms_dir, RETRO_PLATFORM_DIR[g.platform]})
+	case .Rom:
+		// a Switch game with updates / DLC: a folder of its own, so they stay together
+		if len(switch_addons(g)) > 0 do return tjoin({app.roms_dir, RETRO_PLATFORM_DIR[g.platform], install_name(g.title)})
+		return tjoin({app.roms_dir, RETRO_PLATFORM_DIR[g.platform]})
 	case .Folder:
 		base := filepath.base(strings.trim_right(g.root, "\\/"))
 		if base == "" || base == "." || strings.has_suffix(base, ":") do base = g.title // a game in a drive's root
@@ -553,13 +557,11 @@ install_copy_file :: proc(j: ^Install_Job, src, dst: string) -> string {
 // A ROM (or a .cue and the files it lists) into games_roms/<platform>/.
 install_rom :: proc(j: ^Install_Job) -> string {
 	src_dir := filepath.dir(j.src)
-	names := make([dynamic]string, context.temp_allocator) // relative to src_dir
-	append(&names, filepath.base(j.src))
-	for n in consoles.disc_image_files(j.src) do if !filepath.is_abs(n) && !strings.contains(n, "..") do append(&names, n) // .cue / .gdi tracks
+	names := device_rom_files(j.src, j.platform, j.serial, cached = false) // relative to src_dir
 	total: i64
 	for n in names {
 		if fi, e := os.stat(tjoin({src_dir, n}), context.temp_allocator); e == nil do total += fi.size
-		else do return fmt.tprintf("Missing %s next to the .cue", n)
+		else do return fmt.tprintf("Missing %s next to %s", n, filepath.base(j.src))
 	}
 	sync.atomic_store(&j.total_bytes, total)
 	if os.make_directory_all(j.dest) != nil do return "Couldn't create the library folder"
@@ -588,6 +590,7 @@ Game_Menu_Row :: enum {
 	Device, // Install to Device: copies a library game to a drive (device_menu)
 	Browse, // file explorer on the card's drive (fileexplorer.odin)
 	Mods, // the game's Mods menu (mods.odin), when APP/mods has any for it
+	Content, // a Switch game's updates / DLC: the Mods menu's UPDATES & DLC tab (switch_addons)
 	Plugin, // a plugin's game_actions row (Game_Menu_Item.action)
 	Delete, // Library only: removes the game's folder / ROM file (press twice)
 	Rescan, // GAMES only: rescans drives, library, movies and apps (Y opens the platform rail there)
@@ -613,6 +616,8 @@ Game_Menu :: struct {
 	del_armed: bool, // "Delete from Library" pressed once
 	mods_on:   int,  // mods_count at open: the "Mods" row shows when mods_total > 0
 	mods_total: int,
+	content_on:    int, // content_count at open: the "Updates & DLC" row shows when content_total > 0
+	content_total: int,
 	play:      bool, // Play chosen: launched by game_menu_update, outside the draw pass
 	pick_disc: bool, // the disc picker of a multi-disc game (group_discs): one Play row per disc
 	disc:      int,  // the disc to play: 0 = the card's own, k = its discs[k - 1]; -1 = the card (may ask)
@@ -633,6 +638,7 @@ game_menu_open :: proc(s: Screen, i: int) {
 	game_menu.installed = can && install_exists(g, kind)
 	plugins_game_actions_collect(g)
 	game_menu.mods_on, game_menu.mods_total = mods_count(g)
+	game_menu.content_on, game_menu.content_total = content_count(g)
 	game_menu.pick_disc = false
 	game_menu.open = true
 	sfx_click()
@@ -682,6 +688,7 @@ game_menu_rows :: proc(g: ^Game) -> []Game_Menu_Item {
 	if device_can(g) && !install_is(g) do append(&rows, Game_Menu_Item{row = .Device})
 	if g.from_drive && g.drive_letter >= 'A' && g.drive_letter <= 'Z' do append(&rows, Game_Menu_Item{row = .Browse})
 	if game_menu.mods_total > 0 do append(&rows, Game_Menu_Item{row = .Mods})
+	if game_menu.content_total > 0 do append(&rows, Game_Menu_Item{row = .Content})
 	for _, i in plugin_game_actions do append(&rows, Game_Menu_Item{row = .Plugin, action = i})
 	if game_deletable(g) do append(&rows, Game_Menu_Item{row = .Delete})
 	if game_menu.screen == .Library do append(&rows, Game_Menu_Item{row = .Rescan})
@@ -716,6 +723,7 @@ game_menu_label :: proc(g: ^Game, item: Game_Menu_Item) -> string {
 	case .Device: return "Install to Device…"
 	case .Browse: return "Browse Files"
 	case .Mods: return fmt.tprintf("Mods  ·  %d of %d on", game_menu.mods_on, game_menu.mods_total)
+	case .Content: return fmt.tprintf("Updates & DLC  ·  %d of %d on", game_menu.content_on, game_menu.content_total)
 	case .Plugin: return plugin_game_actions[item.action].name
 	case .Delete: return game_menu.del_armed ? "Press Again to Delete (can't be undone)" : "Delete from Library"
 	case .Rescan: return "Rescan Library"
@@ -732,6 +740,7 @@ game_menu_icon :: proc(item: Game_Menu_Item) -> Menu_Icon {
 	case .Device:         return .Device
 	case .Browse:         return .Folder
 	case .Mods:           return .Mods
+	case .Content:        return .Install
 	case .Plugin:         return .Plugin
 	case .Delete:         return .Delete
 	case .Rescan:         return .Restart
@@ -836,6 +845,9 @@ game_menu_choose :: proc(g: ^Game, item: Game_Menu_Item) {
 	case .Mods:
 		game_menu.open = false
 		mods_menu_open(g)
+	case .Content:
+		game_menu.open = false
+		mods_menu_open(g, tab = MODS_TAB_CONTENT)
 	case .Plugin:
 		game_menu.open = false
 		sfx_click()
@@ -998,11 +1010,14 @@ device_dest :: proc(g: ^Game, letter: u8) -> string {
 	return fmt.tprintf("%c:\\%s", letter, install_name(name))
 }
 
-// A loose ROM's files, relative to its folder: the ROM, then what a .cue / .gdi lists (temp).
-device_rom_files :: proc(rom: string) -> []string {
+// A loose ROM's files, relative to its folder (temp): the ROM, then what a .cue / .gdi lists, or a
+// Switch game's updates / DLC (switch_addons_of), so they go along to the library / a device.
+// cached = false on the install worker (no shared cache there).
+device_rom_files :: proc(rom: string, platform: Retro_Platform, serial: string, cached := true) -> []string {
 	names := make([dynamic]string, context.temp_allocator)
 	append(&names, filepath.base(rom))
 	for n in consoles.disc_image_files(rom) do if !filepath.is_abs(n) && !strings.contains(n, "..") do append(&names, n)
+	if platform == .SWITCH do for a in switch_addons_of(rom, serial, cached) do append(&names, a.rel)
 	return names[:]
 }
 
@@ -1010,7 +1025,7 @@ device_game_size :: proc(g: ^Game) -> i64 {
 	if g.saber_dir != "" || os.is_dir(g.rom_path) do return install_tree_size(g.root, true, device = true)
 	total: i64
 	dir := filepath.dir(g.rom_path)
-	for n in device_rom_files(g.rom_path) {
+	for n in device_rom_files(g.rom_path, g.platform, g.disc_serial) {
 		if fi, e := os.stat(tjoin({dir, n}), context.temp_allocator); e == nil do total += fi.size
 	}
 	return total
@@ -1248,7 +1263,7 @@ install_device :: proc(j: ^Install_Job) -> string {
 		total = install_tree_size(j.src, true, largest = &largest, device = true)
 	} else {
 		src_dir = filepath.dir(j.src)
-		names = device_rom_files(j.src)
+		names = device_rom_files(j.src, j.platform, j.serial, cached = false)
 		for n in names {
 			fi, e := os.stat(tjoin({src_dir, n}), context.temp_allocator)
 			if e != nil do return fmt.tprintf("Missing %s", n)

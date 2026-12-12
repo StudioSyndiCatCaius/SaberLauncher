@@ -36,7 +36,7 @@ Platform :: enum {
 	WII,
 	PS3, // decrypted disc images (.iso), played by RPCS3
 	N3DS, // decrypted ROMs (.3ds/.cci/.cxi/.cia), n3ds.odin
-	SWITCH, // .nsp/.xci/.nro: no libretro core, played by an external emulator (EXT_EMU_DEFAULT, Eden)
+	SWITCH, // .nsp/.nsz/.xci/.xcz/.nro (switch.odin): no libretro core, played by an external emulator (EXT_EMU_DEFAULT, Eden)
 	XBOX,   // original Xbox XISO images (.iso/.xiso, xbox_iso_info): external emulator (xemu)
 	VITA,   // PS Vita dumps (.vpk/.zip or a folder, vita.odin): external emulator (Vita3K)
 }
@@ -181,7 +181,7 @@ rom_platform :: proc(ext: string) -> (Platform, bool) {
 	case ".nds":                 return .NDS, true
 	case ".pce":                 return .PCE, true
 	case ".a26":                 return .A2600, true
-	case ".nsp", ".xci", ".nro":  return .SWITCH, true
+	case ".nsp", ".nsz", ".xci", ".xcz", ".nro": return .SWITCH, true
 	}
 	return .None, false
 }

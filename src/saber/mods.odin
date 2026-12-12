@@ -1076,8 +1076,11 @@ dolphin_texture_mods :: proc(g: ^Game) -> bool {
 // Mods menu: a full-screen page opened from a game's actions menu ("Mods"). Its own header bar
 // (MODS, the ACTIVE MODS / PRESETS tabs, the game), the list on the left, the focused entry's
 // details on the right. B goes back to the actions menu.
-//   ACTIVE MODS  every mod with an on / off switch (mods start on)
-//   PRESETS      pick one: turns on exactly the mods it lists, the rest off
+//   ACTIVE MODS    every mod with an on / off switch (mods start on)
+//   PRESETS        pick one: turns on exactly the mods it lists, the rest off
+//   UPDATES & DLC  Switch games only, when they have any (library.odin switch_addons): an on / off
+//                  switch per update / DLC file, saved in APP/savedata/content/switch/<title id>.ini
+//                  (`off=<file name>`) and handed to the emulator as ctx.content
 // Each mod folder may carry (all optional):
 //   thumbnail.png / .jpg / .webp (or preview.*)   a 16:9 picture for the list and the details
 //   mod.ini   name=, author=, version=, description= (several description= lines = paragraphs);
@@ -1115,7 +1118,22 @@ Mod_Preset :: struct {
 	mods:   [dynamic]string,
 }
 
+// A Switch game's update / DLC file (Switch_Addon) in the UPDATES & DLC tab.
+Content_Entry :: struct {
+	file:     string, // file name: what the savedata lists
+	path:     string,
+	title:    string, // the file name without its [tags] / extension
+	title_id: string,
+	kind:     consoles.Switch_Kind,
+	version:  int,
+	size:     i64,
+	off:      bool,
+	knob:     f32,
+}
+
+MODS_TAB_CONTENT :: 2
 MODS_MENU_TABS := []string{"ACTIVE MODS", "PRESETS"}
+MODS_MENU_TABS_CONTENT := []string{"ACTIVE MODS", "PRESETS", "UPDATES & DLC"}
 MOD_THUMB_NAMES :: []string{"thumbnail", "preview"}
 MODS_ROW_H :: 92
 MODS_ROW_GAP :: 10
@@ -1124,8 +1142,8 @@ mods_menu: struct {
 	open:         bool,
 	from_menu:    bool, // opened from the actions menu: B goes back to it
 	t:            f32,
-	tab:          int, // 0 active mods, 1 presets
-	sel, first:   [2]int,
+	tab:          int, // 0 active mods, 1 presets, 2 updates & DLC (MODS_TAB_CONTENT)
+	sel, first:   [3]int,
 	follow:       bool, // keep the selection in view (pad moves; the mouse wheel scrolls freely)
 	tab_x, tab_w: f32,
 	game:         string,
@@ -1133,6 +1151,12 @@ mods_menu: struct {
 	folders:      [dynamic]Mod_Folder,
 	list:         [dynamic]Mod_Entry,
 	presets:      [dynamic]Mod_Preset,
+	content:      [dynamic]Content_Entry,
+	content_state: string, // its savedata .ini (content_state_path)
+}
+
+mods_menu_tabs :: proc() -> []string {
+	return len(mods_menu.content) > 0 ? MODS_MENU_TABS_CONTENT : MODS_MENU_TABS
 }
 
 mods_name_in :: proc(names: []string, name: string) -> bool {
@@ -1306,14 +1330,22 @@ mods_menu_clear :: proc() {
 		for n in p.mods do delete(n)
 		delete(p.mods)
 	}
+	for e in mods_menu.content {
+		delete(e.file)
+		delete(e.path)
+		delete(e.title)
+		delete(e.title_id)
+	}
 	clear(&mods_menu.folders)
 	clear(&mods_menu.list)
 	clear(&mods_menu.presets)
+	clear(&mods_menu.content)
 	delete(mods_menu.game)
-	mods_menu.game = ""
+	delete(mods_menu.content_state)
+	mods_menu.game, mods_menu.content_state = "", ""
 }
 
-mods_menu_open :: proc(g: ^Game, from_menu := true) {
+mods_menu_open :: proc(g: ^Game, from_menu := true, tab := 0) {
 	mods_menu_clear()
 	mods_menu.game = strings.clone(g.title)
 	mods_menu.platform = RETRO_PLATFORM_NAME[g.platform]
@@ -1326,10 +1358,22 @@ mods_menu_open :: proc(g: ^Game, from_menu := true) {
 		for mf in mods_in_folder(gdir, mods_file_platform(g.platform)) do append(&mods_menu.list, mod_entry_load(fi, plat, gdir, mf, mods_name_in(off[:], mf.name)))
 		mods_presets_load(fi, gdir)
 	}
+	if addons := switch_addons(g); len(addons) > 0 {
+		mods_menu.content_state = strings.clone(content_state_path(g))
+		off, _ := mods_state_load(mods_menu.content_state)
+		for a in addons {
+			is_off := mods_name_in(off[:], a.name)
+			append(&mods_menu.content, Content_Entry{
+				file = strings.clone(a.name), path = strings.clone(a.path), title = strings.clone(content_title(a.name)),
+				title_id = strings.clone(a.title_id), kind = a.kind, version = a.version, size = a.size,
+				off = is_off, knob = is_off ? 0 : 1,
+			})
+		}
+	}
 	mods_menu.open = true
 	mods_menu.from_menu = from_menu
 	mods_menu.t = 0
-	mods_menu.tab = 0
+	mods_menu.tab = clamp(tab, 0, len(mods_menu_tabs()) - 1)
 	mods_menu.sel, mods_menu.first = {}, {}
 	mods_menu.follow = true
 	mods_menu.tab_w = 0
@@ -1343,13 +1387,55 @@ mods_menu_close :: proc(back: bool) {
 	if !back || !mods_menu.from_menu do return
 	if g := game_menu_game(); g != nil {
 		game_menu.mods_on, game_menu.mods_total = mods_count(g)
+		game_menu.content_on, game_menu.content_total = content_count(g)
 		game_menu.armed, game_menu.del_armed = false, false
 		game_menu.open = true
 	}
 }
 
 mods_menu_count :: proc(tab: int) -> int {
-	return tab == 0 ? len(mods_menu.list) : len(mods_menu.presets)
+	switch tab {
+	case 0:                return len(mods_menu.list)
+	case MODS_TAB_CONTENT: return len(mods_menu.content)
+	}
+	return len(mods_menu.presets)
+}
+
+mods_menu_content_on :: proc() -> int {
+	on := 0
+	for e in mods_menu.content do if !e.off do on += 1
+	return on
+}
+
+// A dump's name for the list: "Mario Kart 8 Deluxe [0100...800][v196608].nsp" -> "Mario Kart 8 Deluxe".
+content_title :: proc(file: string) -> string {
+	stem := strings.trim_suffix(file, filepath.ext(file))
+	if i := strings.index_byte(stem, '['); i > 0 do stem = stem[:i]
+	stem = strings.trim_space(stem)
+	return stem != "" ? stem : file
+}
+
+// "Update  ·  v196608 (3rd update)" / "DLC  ·  0100152000023001".
+content_byline :: proc(e: Content_Entry) -> string {
+	kind := consoles.SWITCH_KIND_NAME[e.kind]
+	if e.kind == .Update && e.version > 0 {
+		n := e.version / 65536
+		if n > 0 && e.version % 65536 == 0 do return fmt.tprintf("%s  ·  v%d (release %d)", kind, e.version, n)
+		return fmt.tprintf("%s  ·  v%d", kind, e.version)
+	}
+	if e.title_id != "" do return fmt.tprintf("%s  ·  %s", kind, e.title_id)
+	return kind
+}
+
+mods_menu_content_toggle :: proc(i: int) {
+	if i < 0 || i >= len(mods_menu.content) do return
+	mods_menu.content[i].off = !mods_menu.content[i].off
+	b := strings.builder_make(context.temp_allocator)
+	fmt.sbprintfln(&b, "; Saber Mods menu: updates / DLC of %s", mods_menu.game)
+	for e in mods_menu.content do if e.off do fmt.sbprintfln(&b, "off=%s", e.file)
+	_ = os.make_directory_all(filepath.dir(mods_menu.content_state))
+	if os.write_entire_file(mods_menu.content_state, strings.to_string(b)) != nil do set_status("Couldn't save the update / DLC choices")
+	sfx_click()
 }
 
 mods_menu_on :: proc() -> int {
@@ -1416,8 +1502,9 @@ mods_menu_input :: proc() {
 		mods_menu_close(false)
 		return
 	}
-	if input.menu_l do mods_menu_set_tab(0)
-	if input.menu_r do mods_menu_set_tab(1)
+	ntabs := len(mods_menu_tabs())
+	if input.menu_l do mods_menu_set_tab(max(mods_menu.tab - 1, 0))
+	if input.menu_r do mods_menu_set_tab(min(mods_menu.tab + 1, ntabs - 1))
 	tab := mods_menu.tab
 	n := mods_menu_count(tab)
 	if n == 0 do return
@@ -1426,6 +1513,9 @@ mods_menu_input :: proc() {
 	if tab == 0 {
 		off := mods_menu.list[sel].off
 		if input.confirm || (input.right && off) || (input.left && !off) do mods_menu_toggle(sel)
+	} else if tab == MODS_TAB_CONTENT {
+		off := mods_menu.content[sel].off
+		if input.confirm || (input.right && off) || (input.left && !off) do mods_menu_content_toggle(sel)
 	} else if input.confirm {
 		mods_menu_apply_preset(sel)
 	}
@@ -1454,7 +1544,7 @@ draw_mods_menu :: proc(w, h: f32) {
 		cy := body.y + body.height * 0.4
 		if tab == 0 {
 			draw_t_center("No mods for this game yet", w * 0.5, cy, 26, COL_TEXT)
-			draw_t_center("Mods go in APP/mods/<platform>/<Game>/<Mod>/mod.lua", w * 0.5, cy + 42, 16, COL_MUTED)
+			draw_t_center(len(mods_menu.content) > 0 ? "Its updates and DLC are in the UPDATES & DLC tab (RB)" : "Mods go in APP/mods/<platform>/<Game>/<Mod>/mod.lua", w * 0.5, cy + 42, 16, COL_MUTED)
 		} else {
 			draw_t_center("No presets", w * 0.5, cy, 26, COL_TEXT)
 			draw_t_center("This game's mods come without presets (presets.ini in its mods folder)", w * 0.5, cy + 42, 16, COL_MUTED)
@@ -1466,10 +1556,10 @@ draw_mods_menu :: proc(w, h: f32) {
 	list_w := clamp(body.width * 0.4, 420, 640)
 	mods_menu_list({body.x, body.y, list_w, body.height}, tab, open)
 	detail := rl.Rectangle{body.x + list_w + 24, body.y, body.width - list_w - 24, body.height}
-	if tab == 0 {
-		mods_detail_mod(detail, sel^, open)
-	} else {
-		mods_detail_preset(detail, sel^, open)
+	switch tab {
+	case 0:                mods_detail_mod(detail, sel^, open)
+	case MODS_TAB_CONTENT: mods_detail_content(detail, sel^, open)
+	case:                  mods_detail_preset(detail, sel^, open)
 	}
 }
 
@@ -1478,15 +1568,17 @@ mods_menu_header :: proc(w, k: f32, open: bool) {
 	draw_glass({-60, -60, w + 120, HEADER_H + 60}, 0, COL_PANEL_SOLID, ui_theme_light ? 0.40 : 0.28, alpha = k, refract = 10, fx = .Bar)
 	rl.DrawRectangleRounded({PAD, 28, 4, 28}, 1, 4, COL_ACCENT)
 	draw_t("MODS", PAD + 16, 24, 32, COL_TEXT)
-	draw_tab_row(MODS_MENU_TABS, mods_menu.tab, w * 0.5, 33, &mods_menu.tab_x, &mods_menu.tab_w)
+	tabs := mods_menu_tabs()
+	draw_tab_row(tabs, mods_menu.tab, w * 0.5, 33, &mods_menu.tab_x, &mods_menu.tab_w)
 	if open && rl.IsMouseButtonPressed(.LEFT) {
-		if hit := tab_row_hover(MODS_MENU_TABS, w * 0.5, 33); hit >= 0 do mods_menu_set_tab(hit)
+		if hit := tab_row_hover(tabs, w * 0.5, 33); hit >= 0 do mods_menu_set_tab(hit)
 	}
 	// the game, at the right
 	room := w * 0.5 - 220 - PAD
 	tw := min(measure_t(mods_menu.game, 20), room)
 	draw_t_fit(mods_menu.game, w - PAD - tw, 20, tw, 20, COL_TEXT, false)
-	draw_t_right(fmt.tprintf("%s  ·  %d of %d mods on", mods_menu.platform, mods_menu_on(), len(mods_menu.list)), w - PAD, 48, 15, COL_MUTED)
+	counts := mods_menu.tab == MODS_TAB_CONTENT ? fmt.tprintf("%d of %d updates / DLC on", mods_menu_content_on(), len(mods_menu.content)) : fmt.tprintf("%d of %d mods on", mods_menu_on(), len(mods_menu.list))
+	draw_t_right(fmt.tprintf("%s  ·  %s", mods_menu.platform, counts), w - PAD, 48, 15, COL_MUTED)
 }
 
 mods_menu_list :: proc(r: rl.Rectangle, tab: int, open: bool) {
@@ -1506,7 +1598,7 @@ mods_menu_list :: proc(r: rl.Rectangle, tab: int, open: bool) {
 	rw := r.width - (n > vis ? 16 : 0)
 	for i in first^ ..< min(n, first^ + vis) {
 		rr := rl.Rectangle{r.x, r.y + f32(i - first^) * step, rw, MODS_ROW_H}
-		clicked := open && list_row_mouse(tab == 0 ? "modrow" : "modpreset", i, rr, sel)
+		clicked := open && list_row_mouse(tab == 0 ? "modrow" : tab == MODS_TAB_CONTENT ? "modcontent" : "modpreset", i, rr, sel)
 		focused := i == sel^
 		draw_panel(rr, focused)
 		th := rl.Rectangle{rr.x + 12, rr.y + 12, (MODS_ROW_H - 24) * 16.0 / 9.0, MODS_ROW_H - 24}
@@ -1524,6 +1616,15 @@ mods_menu_list :: proc(r: rl.Rectangle, tab: int, open: bool) {
 			draw_t_fit(first_line(e.desc), tx, rr.y + 62, tw, 14, with_alpha(COL_MUTED, 170), false)
 			draw_switch(ctl, e.knob, focused)
 			if hit do mods_menu_toggle(i)
+		} else if tab == MODS_TAB_CONTENT {
+			e := &mods_menu.content[i]
+			e.knob = smooth_to(e.knob, e.off ? 0 : 1, 18)
+			draw_content_thumb(e^, th)
+			draw_t_fit(e.title, tx, rr.y + 14, tw, 20, name_col, focused)
+			draw_t_fit(content_byline(e^), tx, rr.y + 41, tw, 14, COL_MUTED, false)
+			draw_t_fit(e.file, tx, rr.y + 62, tw, 14, with_alpha(COL_MUTED, 170), false)
+			draw_switch(ctl, e.knob, focused)
+			if hit do mods_menu_content_toggle(i)
 		} else {
 			p := mods_menu.presets[i]
 			active := mods_preset_active(p)
@@ -1559,6 +1660,35 @@ mods_detail_mod :: proc(r: rl.Rectangle, i: int, open: bool) {
 	if open && ui_button("mod-toggle", br, e.off ? "Turn On" : "Turn Off", true, true) do mods_menu_toggle(i)
 	draw_t_fit(e.path, br.x + br.width + 20, bar_y + 9, inner.width - br.width - 20, 14, COL_MUTED, false)
 	draw_t_fit("Changes apply the next time the game starts", br.x + br.width + 20, bar_y + 30, inner.width - br.width - 20, 14, with_alpha(COL_MUTED, 170), false)
+}
+
+mods_detail_content :: proc(r: rl.Rectangle, i: int, open: bool) {
+	e := &mods_menu.content[i]
+	inner := mods_detail_panel(r)
+	hero := mods_hero(inner, 0.34)
+	draw_content_thumb(e^, hero)
+	y := hero.y + hero.height + 22
+	pill_w := mods_pill(e.off ? "OFF" : "ON", inner.x + inner.width, y + 4, e.off ? COL_MUTED : COL_ACCENT)
+	draw_t_fit(e.title, inner.x, y, inner.width - pill_w - 16, 30, COL_TEXT, true)
+	y += 42
+	draw_t_fit(content_byline(e^), inner.x, y, inner.width, 16, COL_MUTED, false)
+	y += 32
+	desc := e.kind == .Update ? "An update of the game. The emulator loads it from this file when the game starts, without installing anything. Turned off, the game starts at its own version (or another update that is on)." : "Downloadable content for the game. The emulator loads it from this file when the game starts, without installing anything. Turned off, the game starts without it."
+	bar_y := inner.y + inner.height - 54
+	mods_draw_text_block(fmt.tprintf("%s\n\n%s  ·  %s", desc, e.file, fmt_bytes(e.size)), inner.x, y, inner.width, bar_y - 20)
+	br := rl.Rectangle{inner.x, bar_y, 260, 54}
+	if open && ui_button("content-toggle", br, e.off ? "Turn On" : "Turn Off", true, true) do mods_menu_content_toggle(i)
+	draw_t_fit(filepath.dir(e.path), br.x + br.width + 20, bar_y + 9, inner.width - br.width - 20, 14, COL_MUTED, false)
+	draw_t_fit("Changes apply the next time the game starts", br.x + br.width + 20, bar_y + 30, inner.width - br.width - 20, 14, with_alpha(COL_MUTED, 170), false)
+}
+
+// An update / DLC's picture: its kind written large on the placeholder gradient (dimmed when off).
+draw_content_thumb :: proc(e: Content_Entry, r: rl.Rectangle) {
+	draw_mod_placeholder("", r)
+	label := e.kind == .Update ? "UPDATE" : "DLC"
+	size := clamp(r.height * 0.3, 11, 64)
+	draw_t_center(label, r.x + r.width * 0.5, r.y + (r.height - size) * 0.5, size, with_alpha(COL_TEXT, 210))
+	if e.off do rl.DrawRectangleRec(r, with_alpha(COL_SHADE, 120))
 }
 
 mods_detail_preset :: proc(r: rl.Rectangle, i: int, open: bool) {
