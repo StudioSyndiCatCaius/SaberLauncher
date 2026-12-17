@@ -45,6 +45,10 @@ package saber
 //   fit: "stretch" (default) | "cover" | "contain". align: "left" | "center" | "right".
 //
 // Select / Esc opens the Home menu (Resume, Restart, Close): the channel never gets that button.
+//
+// The preview's Update button starts the channel that installed this one (its .saber_shop marker's
+// updater=, default the Channel Shop) with the global CHANNEL_ARGS = {update = "<folder>"}; that channel
+// updates it and closes itself. Without a marker (hand-made, dev) the button only says why it can't.
 
 import "base:runtime"
 import "core:c"
@@ -67,6 +71,7 @@ Channel :: struct {
 	bgm:         string, // music path, "" = none
 	jingle:      string, // preview jingle path, "" = none
 	background:  string, // info.toml background= (full path), drawn under frame(); "" = none
+	updater:     string, // folder of the channel that updates it (.saber_shop marker); "" = not updatable here
 	thumb:       rl.Texture2D,
 	has_thumb:   bool,
 	logo:        rl.Texture2D,
@@ -79,6 +84,8 @@ CHANNEL_COLS :: 4
 CHANNEL_SLOTS :: 12 // empty slots fill the grid up to this, like the Wii menu
 CHANNEL_ASPECT :: 0.6 // tile height / width
 CHANNEL_BGM_WAIT :: 0.35
+CHANNEL_MARKER :: ".saber_shop" // written by the Channel Shop into the channels it installs
+CHANNEL_UPDATER :: "ChannelShop" // the marker's default updater=
 
 Channel_Menu_Row :: enum {
 	Resume,
@@ -108,11 +115,12 @@ Channels :: struct {
 	preview:     bool,
 	preview_t:   f32,
 	preview_idx: int,
-	preview_btn: int, // 0 = Back, 1 = Start
+	preview_btn: int, // 0 = Back, 1 = Update, 2 = Start
 	// running channel
 	running:     int, // index in list, -1 = none
 	L:           ^lua_State,
 	start_req:   int, // -1 = none; started by channels_update (outside drawing)
+	start_update: string, // the next start gets CHANNEL_ARGS = {update = this folder} ("" = none)
 	close_req:   bool,
 	rescan_req:  bool, // Rescan_Channels(): done once no channel runs
 	restart_req: bool,
@@ -195,6 +203,10 @@ channels_scan :: proc() {
 			}
 		}
 		if ch.name == "" do ch.name = strings.clone(fi.name)
+		if mark, err := os.read_entire_file(tjoin({fi.fullpath, CHANNEL_MARKER}), context.temp_allocator); err == nil {
+			ini_str(string(mark), "updater", &ch.updater)
+			if ch.updater == "" do ch.updater = strings.clone(CHANNEL_UPDATER)
+		}
 		channel_load_assets(&ch)
 		append(&chan.list, ch)
 	}
@@ -322,6 +334,7 @@ channels_free_list :: proc() {
 		delete(ch.bgm)
 		delete(ch.jingle)
 		delete(ch.background)
+		delete(ch.updater)
 	}
 	clear(&chan.list)
 }
@@ -523,7 +536,7 @@ channel_preview_open :: proc(i: int) {
 	chan.sel = i
 	chan.preview = true
 	chan.preview_idx = i
-	chan.preview_btn = 1
+	chan.preview_btn = 2
 	chan.preview_t = 0
 	channel_jingle_play(chan.list[i].jingle)
 	sfx_click()
@@ -537,15 +550,42 @@ channel_preview_close :: proc(sound := true) {
 
 channel_preview_input :: proc() {
 	if input.left || input.right {
-		chan.preview_btn = input.left ? 0 : 1
-		sfx_click()
+		btn := clamp(chan.preview_btn + (input.left ? -1 : 1), 0, 2)
+		if btn != chan.preview_btn do sfx_click()
+		chan.preview_btn = btn
 	}
 	switch {
 	case input.cancel || input.power: channel_preview_close()
-	case input.confirm:
-		if chan.preview_btn == 0 do channel_preview_close()
-		else do chan.start_req = chan.preview_idx
+	case input.confirm: channel_preview_press(chan.preview_btn)
 	}
+}
+
+channel_preview_press :: proc(btn: int) {
+	switch btn {
+	case 0: channel_preview_close()
+	case 1: channel_update_req(chan.preview_idx)
+	case 2: chan.start_req = chan.preview_idx
+	}
+}
+
+// Update: starts the channel's updater (the Channel Shop) with CHANNEL_ARGS = {update = its folder}.
+channel_update_req :: proc(i: int) {
+	if i < 0 || i >= len(chan.list) do return
+	ch := &chan.list[i]
+	if ch.updater == "" {
+		set_status("%s wasn't installed from the Channel Shop, so it can't be updated here.", ch.name)
+		sfx_back()
+		return
+	}
+	for u, j in chan.list {
+		if !eq_fold(u.folder, ch.updater) do continue
+		delete(chan.start_update)
+		chan.start_update = strings.clone(ch.folder)
+		chan.start_req = j
+		return
+	}
+	set_status("%s is updated by the %s channel, which isn't installed.", ch.name, ch.updater)
+	sfx_back()
 }
 
 draw_channel_preview :: proc(w, h: f32) {
@@ -587,20 +627,21 @@ draw_channel_preview :: proc(w, h: f32) {
 		else do draw_t_center(meta, w * 0.5, y + 42, 16, fade_color(COL_MUTED, a))
 	}
 
-	// Back / Start, Wii style at the bottom corners of the banner
-	btn_w: f32 = 260
+	// Back / Start, Wii style at the bottom corners of the banner, Update between them
 	btn_h: f32 = 56
+	btn_w := min(f32(260), (banner.width - 32) / 3)
 	by := area.y + area.height - btn_h - 18
-	back := rl.Rectangle{banner.x, by, btn_w, btn_h}
-	start := rl.Rectangle{banner.x + banner.width - btn_w, by, btn_w, btn_h}
-	if chan.preview && t > 0.9 {
-		if mouse_over(back, true) do chan.preview_btn = 0
-		if mouse_over(start, true) do chan.preview_btn = 1
-		if ui_button("chan-back", back, "Back", chan.preview_btn == 0, true) do channel_preview_close()
-		if ui_button("chan-start", start, "Start", chan.preview_btn == 1, true) do chan.start_req = chan.preview_idx
-	} else {
-		ui_button("", back, "Back", false, true)
-		ui_button("", start, "Start", false, true)
+	rects := [3]rl.Rectangle{
+		{banner.x, by, btn_w, btn_h},
+		{banner.x + (banner.width - btn_w) * 0.5, by, btn_w, btn_h},
+		{banner.x + banner.width - btn_w, by, btn_w, btn_h},
+	}
+	ids := [3]string{"chan-back", "chan-update", "chan-start"}
+	labels := [3]string{"Back", "Update", "Start"}
+	live := chan.preview && t > 0.9
+	for r, b in rects {
+		if live && mouse_over(r, true) do chan.preview_btn = b
+		if ui_button(live ? ids[b] : "", r, labels[b], live && chan.preview_btn == b, true) && live do channel_preview_press(b)
 	}
 }
 
@@ -751,6 +792,10 @@ CHANNEL_API := [?]struct {
 GUI_LUA :: #load("gui.lua", string)
 
 channel_start :: proc(i: int) {
+	// the Update button's request goes to this start only, even one that fails
+	update := chan.start_update
+	chan.start_update = ""
+	defer delete(update)
 	ch := &chan.list[i]
 	L, err := lua_saber_state(tjoin({ch.dir, "channel.lua"}), ch.dir, channel = true)
 	if L == nil {
@@ -760,6 +805,13 @@ channel_start :: proc(i: int) {
 		return
 	}
 	lua_setglobal(L, "CHANNEL")
+	// CHANNEL_ARGS: what it was started for (the Update button: {update = "<folder>"}), else an empty table
+	lua_createtable(L, 0, 1)
+	if update != "" {
+		lua_pushstring(L, strings.clone_to_cstring(update, context.temp_allocator))
+		lua_setfield(L, -2, "update")
+	}
+	lua_setglobal(L, "CHANNEL_ARGS")
 	lua_watch_install(L)
 
 	chan.L = L

@@ -271,7 +271,7 @@ n3ds_card_image :: proc(smdh: []byte) -> (rl.Image, bool) {
 	img := rl.GenImageGradientLinear(400, 240, 0, top, bot)
 	big := rl.ImageCopy(icon)
 	rl.ImageResize(&big, 144, 144)
-	rl.ImageDraw(&img, big, {0, 0, 144, 144}, {128, 48, 144, 144}, rl.WHITE)
+	rl.ImageDrawImage(&img, big, 128, 48, rl.WHITE)
 	rl.UnloadImage(big)
 	return img, true
 }
