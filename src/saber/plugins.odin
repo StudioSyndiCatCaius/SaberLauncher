@@ -224,6 +224,7 @@ PLUGIN_API := [?]struct {
 	{"Link_Dir", lua_link_dir},
 	{"Link_Target", lua_link_target},
 	{"Unlink_Dir", lua_unlink_dir},
+	{"Link_File", lua_link_file},
 	{"Run", lua_run},
 	{"Run_Status", lua_run_status},
 	{"Ensure_Memory", lua_ensure_memory},
@@ -728,6 +729,8 @@ push_game_table :: proc(L: ^lua_State, g: ^Game) {
 	// cover collection (covers.odin): its folder ("" = a disc, none) and the picture shown now ("" = none on disk)
 	push_field(L, "covers", game_covers_dir(g))
 	push_field(L, "box", game_box_on_disk(g))
+	// PC games: the exe's file name (saber.ini exe=, "swkotor2.exe"), what mods' gameids.txt name them by
+	if game_is_pc(g) do push_field(L, "exe", filepath.base(strings.trim_space(g.exe_name)))
 }
 
 // ROMs: file = file name without extension, crc = CRC32 hex ("" when not hashed), rom = full path
@@ -1807,6 +1810,20 @@ lua_link_target :: proc "c" (L: ^lua_State) -> c.int {
 lua_unlink_dir :: proc "c" (L: ^lua_State) -> c.int {
 	context = runtime.default_context()
 	lua_pushboolean(L, platforms.dir_unlink(lua_plugin_path(L, lua_string(L, 1))) ? 1 : 0)
+	return 1
+}
+
+// Link_File(link, target) -> true | nil, err: a hard link, so `link` is the file `target` under a
+// second name (instant, nothing copied; NTFS, same drive only). Never replaces an existing file.
+lua_link_file :: proc "c" (L: ^lua_State) -> c.int {
+	context = runtime.default_context()
+	link := lua_plugin_path(L, lua_string(L, 1))
+	target := lua_plugin_path(L, lua_string(L, 2))
+	if link == "" || target == "" do return lua_fail(L, "Link_File: missing path")
+	if !os.is_file(target) do return lua_fail(L, "Link_File: the target file doesn't exist")
+	if os.exists(link) do return lua_fail(L, "Link_File: a file is already there")
+	if !platforms.file_link(link, target) do return lua_fail(L, "Link_File: couldn't create the link (it needs the same NTFS drive)")
+	lua_pushboolean(L, 1)
 	return 1
 }
 

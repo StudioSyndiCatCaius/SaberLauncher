@@ -112,23 +112,30 @@ MOD_API := [?]struct {
 	{"Time", lua_mod_time},
 }
 
-// Does this <Game> folder's gameids.txt list the game?
+// Does this <Game> folder's gameids.txt list the game? Serial or ROM name; PC games: the exe's file
+// name with or without .exe (swkotor2.exe / swkotor2), the title or the game's folder name.
 mods_folder_matches :: proc(dir: string, g: ^Game) -> bool {
 	data, err := os.read_entire_file(tjoin({dir, "gameids.txt"}), context.temp_allocator)
 	if err != nil do return false
+	pc := game_is_pc(g)
+	exe := pc ? filepath.base(strings.trim_space(g.exe_name)) : ""
+	folder := pc ? filepath.base(strings.trim_right(g.root, "/\\")) : ""
 	text := string(data)
 	for line in strings.split_lines_iterator(&text) {
 		id := strings.trim_space(line)
 		if id == "" || id[0] == '#' do continue
 		if g.disc_serial != "" && eq_fold(id, g.disc_serial) do return true
 		if g.rom_name != "" && eq_fold(id, g.rom_name) do return true
+		if !pc do continue
+		if exe != "" && (eq_fold(id, exe) || eq_fold(id, filepath.stem(exe))) do return true
+		if eq_fold(id, g.title) || (folder != "" && eq_fold(id, folder)) do return true
 	}
 	return false
 }
 
 // The <Game> folders of APP/mods/<platform> whose gameids.txt lists g (temp).
 mods_game_folders :: proc(g: ^Game) -> []string {
-	plat := RETRO_PLATFORM_DIR[g.platform]
+	plat := mods_platform_dir(g)
 	if plat == "" do return nil
 	games, ok := list_dir(tjoin({app.exe_dir, "mods", plat}))
 	if !ok do return nil
@@ -151,13 +158,23 @@ mods_in_folder :: proc(dir: string, files := false) -> []os.File_Info {
 	return out[:]
 }
 
-// Mods on / in total for g (the actions menu's "Mods" row).
+// Mods on / in total for g (the actions menu's "Mods" row). Of a PC game's launcher mods only the
+// first one on counts (mods_pc_launcher).
 mods_count :: proc(g: ^Game) -> (on, total: int) {
+	pc := game_is_pc(g)
+	launcher := false
 	for gdir in mods_game_folders(g) {
 		off, _ := mods_state_load(mods_state_path(g, gdir))
-		for mf in mods_in_folder(gdir, mods_file_platform(g.platform)) {
+		for mf in mods_in_folder(gdir, mods_files(g)) {
 			total += 1
-			if !mods_name_in(off[:], mf.name) do on += 1
+			if mods_name_in(off[:], mf.name) do continue
+			if pc {
+				if _, is := mod_launcher_read(mf.fullpath); is {
+					if launcher do continue
+					launcher = true
+				}
+			}
+			on += 1
 		}
 	}
 	return
@@ -1071,6 +1088,100 @@ dolphin_texture_mods :: proc(g: ^Game) -> bool {
 	return true
 }
 
+// ======== mods_pc ========
+
+// PC game mods (games started from an exe: _Saber folders, platform .None).
+//
+//   APP/mods/pc/<Game>/gameids.txt    the game's exe file name (swkotor2.exe, or swkotor2), its title, its
+//                                     folder name or saber.ini serial=
+//   APP/mods/pc/<Game>/<Mod>/         every sub-folder is a mod (like file mods), in the same Mods menu
+//   APP/mods/pc/<Game>/<Mod>/mod.ini  name=, author=, version=, description=, and for a launcher mod:
+//       exe=      the mod's own program (relative to <Mod>, or absolute): with the mod on, PLAY starts it
+//                 in place of the game's exe (engine mods / total conversions that ship a launcher)
+//       args=     its arguments: {game_dir} = the folder of the game's exe, {game_exe}, {mod_dir}
+//       workdir=  where it starts (relative to <Mod>); default: the exe's folder
+//       console=show  keep a console program's console window (hidden by default)
+//   APP/mods/pc/<Game>/<Mod>/app.lua  optional app script (library.md), run like an emulator's around
+//       the session: preconfig(ctx) may return this start's arguments (in place of args=) and set
+//       environment variables for it (Set_Env, put back afterwards), boot_error(ctx) explains a start
+//       that failed; ctx adds game_exe / game_dir; SAVE_DIR = APP/savedata/mods/pc/<Mod>/.
+// Only one launcher mod runs: turning one on in the Mods menu turns the game's other ones off, and
+// with several on the first wins. The session (playtime, overlay, splash) is the game's.
+
+MODS_PC_DIR :: "pc"
+
+game_is_pc :: proc(g: ^Game) -> bool {
+	return g.platform == .None && g.bios_dir == ""
+}
+
+// The game's folder in APP/mods (and APP/savedata/mods): its platform's, "pc" for PC games.
+mods_platform_dir :: proc(g: ^Game) -> string {
+	return game_is_pc(g) ? MODS_PC_DIR : RETRO_PLATFORM_DIR[g.platform]
+}
+
+// Is every sub-folder of the game's <Game> folders a mod (no mod.lua needed)?
+mods_files :: proc(g: ^Game) -> bool {
+	return game_is_pc(g) || mods_file_platform(g.platform)
+}
+
+// A launcher mod's mod.ini (temp).
+Mod_Launcher :: struct {
+	dir, title:         string,
+	exe, args, workdir: string,
+	console:            bool, // console=show: keep a console program's window (hidden by default)
+}
+
+mod_launcher_read :: proc(dir: string) -> (l: Mod_Launcher, ok: bool) {
+	data, err := os.read_entire_file(tjoin({dir, "mod.ini"}), context.temp_allocator)
+	if err != nil do return
+	it := string(data)
+	for k, v in ini_next(&it) {
+		switch {
+		case eq_fold(k, "exe"):     l.exe = strings.trim_space(v)
+		case eq_fold(k, "args"):    l.args = v
+		case eq_fold(k, "workdir"): l.workdir = strings.trim_space(v)
+		case eq_fold(k, "name"):    l.title = v
+		case eq_fold(k, "console"): l.console = eq_fold(v, "show")
+		}
+	}
+	l.dir = dir
+	if l.title == "" do l.title = filepath.base(dir)
+	return l, l.exe != ""
+}
+
+// The launcher mod PLAY starts for a PC game: the first one on (temp).
+mods_pc_launcher :: proc(g: ^Game) -> (l: Mod_Launcher, ok: bool) {
+	if !game_is_pc(g) do return
+	for gdir in mods_game_folders(g) {
+		off, _ := mods_state_load(mods_state_path(g, gdir))
+		for mf in mods_in_folder(gdir, true) {
+			if mods_name_in(off[:], mf.name) do continue
+			if l, ok = mod_launcher_read(mf.fullpath); ok do return
+		}
+	}
+	return {}, false
+}
+
+// Plays a PC game through its launcher mod: the mod's app.lua (if any) prepares the start, then its
+// exe runs as the game's session.
+pc_mod_play :: proc(g: ^Game, l: Mod_Launcher) -> (ok: bool, err: string) {
+	mod_dir := win_abs(l.dir)
+	exe, found := resolve_exe(l.exe, {mod_dir})
+	if !found do return false, fmt.tprintf("%s: %s is missing from %s", l.title, l.exe, mod_dir)
+	exe = win_abs(exe)
+	game_exe := ""
+	if p, has := resolve_launch_exe(g); has do game_exe = win_abs(p)
+	game_dir := game_exe != "" ? filepath.dir(game_exe) : win_abs(g.root)
+	work := filepath.dir(exe)
+	if l.workdir != "" {
+		wd := filepath.is_abs(l.workdir) ? l.workdir : tjoin({mod_dir, l.workdir})
+		if os.is_dir(wd) do work = wd
+	}
+	return pc_session(g, {title = l.title, exe = exe, args = l.args, work = work, script_dir = mod_dir, home = mod_dir,
+		save_kind = "mods/pc", hide_console = !l.console,
+		vars = {{"{game_dir}", game_dir}, {"{game_exe}", game_exe}, {"{mod_dir}", mod_dir}}})
+}
+
 // ======== mods_menu ========
 
 // Mods menu: a full-screen page opened from a game's actions menu ("Mods"). Its own header bar
@@ -1109,6 +1220,7 @@ Mod_Entry :: struct {
 	has_thumb: bool,
 	off:       bool,
 	knob:      f32, // the switch's eased position: 0 off .. 1 on
+	launcher:  bool, // a PC launcher mod (mod.ini exe=): only one is on at a time
 }
 
 Mod_Preset :: struct {
@@ -1167,7 +1279,7 @@ mods_name_in :: proc(names: []string, name: string) -> bool {
 // Where the player's choices for a <Game> folder live (temp).
 mods_state_path :: proc(g: ^Game, game_dir: string) -> string {
 	name := fmt.tprintf("%s.ini", filepath.base(strings.trim_right(game_dir, "/\\")))
-	return tjoin({app.exe_dir, "savedata", "mods", RETRO_PLATFORM_DIR[g.platform], name})
+	return tjoin({app.exe_dir, "savedata", "mods", mods_platform_dir(g), name})
 }
 
 // The mods switched off in a <Game> folder + its preset (temp).
@@ -1231,7 +1343,7 @@ mod_lua_header :: proc(path: string, b: ^strings.Builder) {
 }
 
 mod_entry_load :: proc(fi: int, plat: string, game_dir: string, mf: os.File_Info, off: bool) -> Mod_Entry {
-	title, author, version := mf.name, "", ""
+	title, author, version, exe := mf.name, "", "", ""
 	desc := strings.builder_make(context.temp_allocator)
 	if data, err := os.read_entire_file(tjoin({mf.fullpath, "mod.ini"}), context.temp_allocator); err == nil {
 		it := string(data)
@@ -1240,12 +1352,14 @@ mod_entry_load :: proc(fi: int, plat: string, game_dir: string, mf: os.File_Info
 			case eq_fold(k, "name") && v != "": title = v
 			case eq_fold(k, "author"):          author = v
 			case eq_fold(k, "version"):         version = v
+			case eq_fold(k, "exe"):             exe = strings.trim_space(v)
 			case eq_fold(k, "description"):
 				if strings.builder_len(desc) > 0 do strings.write_string(&desc, "\n\n")
 				strings.write_string(&desc, v)
 			}
 		}
 	}
+	if strings.builder_len(desc) == 0 && exe != "" do fmt.sbprintf(&desc, "Starts %s in place of the game.", filepath.base(exe))
 	if strings.builder_len(desc) == 0 do mod_lua_header(tjoin({mf.fullpath, "mod.lua"}), &desc)
 	if strings.builder_len(desc) == 0 do mod_files_summary(mf.fullpath, &desc)
 	if strings.builder_len(desc) == 0 do consoles.wii_mod_summary(mf.fullpath, &desc)
@@ -1257,8 +1371,9 @@ mod_entry_load :: proc(fi: int, plat: string, game_dir: string, mf: os.File_Info
 		version = strings.clone(version),
 		desc    = strings.clone(strings.to_string(desc)),
 		path    = fmt.aprintf("mods/%s/%s/%s", plat, filepath.base(game_dir), mf.name),
-		off     = off,
-		knob    = off ? 0 : 1,
+		off      = off,
+		knob     = off ? 0 : 1,
+		launcher = exe != "",
 	}
 	find: for base in MOD_THUMB_NAMES {
 		for ext in IMG_EXTS {
@@ -1348,15 +1463,24 @@ mods_menu_clear :: proc() {
 mods_menu_open :: proc(g: ^Game, from_menu := true, tab := 0) {
 	mods_menu_clear()
 	mods_menu.game = strings.clone(g.title)
-	mods_menu.platform = RETRO_PLATFORM_NAME[g.platform]
-	plat := RETRO_PLATFORM_DIR[g.platform]
+	mods_menu.platform = platform_name(g.platform)
+	plat := mods_platform_dir(g)
 	for gdir in mods_game_folders(g) {
 		fi := len(mods_menu.folders)
 		path := mods_state_path(g, gdir)
 		off, preset := mods_state_load(path)
 		append(&mods_menu.folders, Mod_Folder{dir = strings.clone(gdir), state = strings.clone(path), preset = strings.clone(preset)})
-		for mf in mods_in_folder(gdir, mods_file_platform(g.platform)) do append(&mods_menu.list, mod_entry_load(fi, plat, gdir, mf, mods_name_in(off[:], mf.name)))
+		for mf in mods_in_folder(gdir, mods_files(g)) do append(&mods_menu.list, mod_entry_load(fi, plat, gdir, mf, mods_name_in(off[:], mf.name)))
 		mods_presets_load(fi, gdir)
+	}
+	// one launcher mod at a time: with several on (new mods start on), the first keeps it
+	launcher := false
+	for &m in mods_menu.list do if m.launcher && !m.off {
+		if launcher {
+			m.off, m.knob = true, 0
+			mods_menu_save(m.folder)
+		}
+		launcher = true
 	}
 	if addons := switch_addons(g); len(addons) > 0 {
 		mods_menu.content_state = strings.clone(content_state_path(g))
@@ -1470,6 +1594,13 @@ mods_menu_toggle :: proc(i: int) {
 	delete(f.preset) // hand-picked now
 	f.preset = ""
 	mods_menu_save(m.folder)
+	// a launcher mod replaces the game's exe: turning one on turns the others off
+	if m.launcher && !m.off {
+		for &o, j in mods_menu.list do if j != i && o.launcher && !o.off {
+			o.off = true
+			mods_menu_save(o.folder)
+		}
+	}
 	sfx_click()
 }
 
@@ -1659,7 +1790,8 @@ mods_detail_mod :: proc(r: rl.Rectangle, i: int, open: bool) {
 	br := rl.Rectangle{inner.x, bar_y, 260, 54}
 	if open && ui_button("mod-toggle", br, e.off ? "Turn On" : "Turn Off", true, true) do mods_menu_toggle(i)
 	draw_t_fit(e.path, br.x + br.width + 20, bar_y + 9, inner.width - br.width - 20, 14, COL_MUTED, false)
-	draw_t_fit("Changes apply the next time the game starts", br.x + br.width + 20, bar_y + 30, inner.width - br.width - 20, 14, with_alpha(COL_MUTED, 170), false)
+	note := e.launcher ? "Starts in place of the game  ·  one such mod at a time" : "Changes apply the next time the game starts"
+	draw_t_fit(note, br.x + br.width + 20, bar_y + 30, inner.width - br.width - 20, 14, with_alpha(COL_MUTED, 170), false)
 }
 
 mods_detail_content :: proc(r: rl.Rectangle, i: int, open: bool) {

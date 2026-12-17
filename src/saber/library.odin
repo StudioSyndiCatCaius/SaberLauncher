@@ -26,6 +26,7 @@ Game :: struct {
 	play_bat:         string,
 	exe_name:         string,
 	launch_args:      string,
+	hide_console:     bool,           // saber.ini console=hide: a console program's window isn't shown
 	work_dir:         string,         // saber.ini workdir=: where the exe starts (relative = the game folder); "" = the game folder
 	records_path:     string,
 	date_first:       string,
@@ -91,6 +92,7 @@ game_from_folder :: proc(root: string, drive_label: string, from_drive: bool) ->
 		ini_str(text, "exe", &g.exe_name)
 		ini_str(text, "args", &g.launch_args)
 		ini_str(text, "workdir", &g.work_dir)
+		if v, found := ini_get(text, "console"); found do g.hide_console = eq_fold(strings.trim_space(v), "hide")
 		ini_str(text, "mod", &g.mod_name, nonempty = true)
 		// optional: lets plugins identify the game (covers, info), e.g. a dumped PS1 disc
 		if v, found := ini_get(text, "serial"); found && v != "" do g.disc_serial = ascii_upper(v)
@@ -185,6 +187,8 @@ resolve_launch_exe :: proc(g: ^Game) -> (path: string, ok: bool) {
 
 game_launch :: proc(g: ^Game) -> (ok: bool, err: string) {
 	if platform_external(g.platform) do return ext_emu_play(g)
+	// a PC game with a launcher mod on starts the mod's program instead (mods.odin, mods_pc)
+	if l, has := mods_pc_launcher(g); has do return pc_mod_play(g, l)
 	if g.platform != .None {
 		if g.gdrom do return retro_play(g) // only explains why it can't play
 		splash_begin(g)
@@ -192,8 +196,20 @@ game_launch :: proc(g: ^Game) -> (ok: bool, err: string) {
 		splash_play_intro()
 		return retro_play(g)
 	}
+	work := g.root
+	if wd := strings.trim_space(g.work_dir); wd != "" {
+		work = filepath.is_abs(wd) ? wd : tjoin({g.root, wd})
+		if !os.exists(work) do work = g.root
+	}
 	cmd, wait_name, fail_msg: string
 	if exe_path, has_exe := resolve_launch_exe(g); has_exe {
+		// a game with its own app script (_Saber/app.lua, e.g. a ModHack port): it prepares every start
+		if os.exists(tjoin({g.saber_dir, "app.lua"})) {
+			root := win_abs(g.root)
+			return pc_session(g, {title = g.title, exe = win_abs(exe_path), args = g.launch_args, work = work,
+				script_dir = g.saber_dir, home = root, save_kind = "library", hide_console = g.hide_console,
+				vars = {{"{game_dir}", root}}})
+		}
 		cmd = platforms.exe_command(exe_path, strings.trim_space(g.launch_args))
 		wait_name = filepath.base(exe_path)
 		fail_msg = fmt.tprintf("Failed to start %s", g.exe_name)
@@ -206,26 +222,80 @@ game_launch :: proc(g: ^Game) -> (ok: bool, err: string) {
 		return false, "Missing exe in saber.ini and no PLAY.bat"
 	}
 
+	work = strings.clone(work) // heap: splash frames free the temp allocator
+	defer delete(work)
 	splash_begin(g)
-	work := g.root
-	if wd := strings.trim_space(g.work_dir); wd != "" {
-		work = filepath.is_abs(wd) ? wd : tjoin({g.root, wd})
-		if !os.exists(work) do work = g.root
-	}
-	pi, created := platforms.spawn_process("", cmd, work)
+	pi, created := platforms.spawn_process("", cmd, work, no_console = g.hide_console)
 	if !created {
 		splash_end()
 		return false, fail_msg
 	}
 	elapsed, _ := run_session(pi, .Game, g.title, wait_name)
+	game_played(g, elapsed)
+	return true, ""
+}
 
-	g.playtime_seconds += max(elapsed, 0)
+// An absolute Windows path (backslashes; temp).
+win_abs :: proc(p: string) -> string {
+	full, _ := filepath.abs(p, context.temp_allocator)
+	full, _ = strings.replace_all(full, "/", "\\", context.temp_allocator)
+	return full
+}
+
+// A PC program started as g's session (pc_session).
+//   script_dir  where its app.lua is looked for (app_script_find)
+//   home        the script's PLUGIN_DIR, and its SAVE_DIR's name: APP/savedata/<save_kind>/<home's name>/
+//   vars        {placeholder, value} pairs replaced in the arguments (after preconfig)
+//   title       what the errors call it
+Pc_Start :: struct {
+	title, exe, args, work:      string,
+	script_dir, home, save_kind: string,
+	hide_console:                bool,
+	vars:                        [][2]string,
+}
+
+// Starts a PC program as g's session, prepared by its app script when it has one: preconfig(ctx) may
+// return this start's arguments (in place of s.args) and Set_Env for this session only, boot_error(ctx)
+// explains a start that failed ("start" / "running" / "ended"). Splash, overlay, playtime: g's.
+// Used by library games with a _Saber/app.lua and by launcher mods (mods.odin).
+pc_session :: proc(g: ^Game, s: Pc_Start) -> (ok: bool, err: string) {
+	args := s.args
+	if own := app_script_begin(s.exe, s.script_dir, g, save_kind = s.save_kind, home = s.home); own != "" do args = own
+	defer app_script_end()
+	for v in s.vars do args, _ = strings.replace_all(args, v[0], v[1], context.temp_allocator)
+	if why := app_script_boot_error(g, "start"); why != "" do return false, why
+	// heap: splash frames and the session free the temp allocator
+	title := strings.clone(s.title)
+	defer delete(title)
+	cmd := strings.clone(platforms.exe_command(s.exe, strings.trim_space(args)))
+	defer delete(cmd)
+	work := strings.clone(s.work)
+	defer delete(work)
+	exe_name := strings.clone(filepath.base(s.exe))
+	defer delete(exe_name)
+	splash_begin(g)
+	pi, created := platforms.spawn_process("", cmd, work, no_console = s.hide_console)
+	if !created {
+		splash_end()
+		return false, fmt.tprintf("%s: couldn't start %s", title, exe_name)
+	}
+	watch := Boot_Watch{g = g}
+	defer delete(watch.error)
+	elapsed, detached := run_session(pi, .Game, g.title, exe_name, &watch)
+	if why := ext_emu_boot_failure(g, title, &watch, elapsed, detached); why != "" do return false, why
+	game_played(g, elapsed)
+	return true, ""
+}
+
+// After a session: playtime and dates, saved to records.ini (library installs; drive ROMs keep them
+// for this run).
+game_played :: proc(g: ^Game, seconds: int) {
+	g.playtime_seconds += max(seconds, 0)
 	today := today_iso()
 	if g.date_first == "" do g.date_first = strings.clone(today)
 	delete(g.date_last)
 	g.date_last = strings.clone(today)
-	game_save_records(g)
-	return true, ""
+	if g.records_path != "" do game_save_records(g)
 }
 
 // ======== external emulators ========
@@ -323,13 +393,7 @@ ext_emu_play :: proc(g: ^Game) -> (ok: bool, err: string) {
 	defer delete(watch.error)
 	elapsed, detached := run_session(pi, .Game, g.title, filepath.base(exe), &watch)
 	if why := ext_emu_boot_failure(g, emu_name, &watch, elapsed, detached); why != "" do return false, why
-
-	g.playtime_seconds += max(elapsed, 0)
-	today := today_iso()
-	if g.date_first == "" do g.date_first = strings.clone(today)
-	delete(g.date_last)
-	g.date_last = strings.clone(today)
-	if g.records_path != "" do game_save_records(g) // library installs; drive ROMs keep it for this run
+	game_played(g, elapsed)
 	return true, ""
 }
 
@@ -342,6 +406,7 @@ ext_emu_boot_failure :: proc(g: ^Game, emu_name: string, w: ^Boot_Watch, elapsed
 	if detached || w.quit || elapsed >= BOOT_WATCH_SEC do return ""
 	if why := app_script_boot_error(g, "ended", elapsed, w.exit_code); why != "" do return why
 	if w.exit_code == 0 do return ""
+	if emu_name == g.title do return fmt.tprintf("%s closed with error %s right after starting.", g.title, exit_code_text(w.exit_code))
 	return fmt.tprintf("%s closed with error %s before %s started. %s", emu_name, exit_code_text(w.exit_code), g.title, exit_code_hint(w.exit_code))
 }
 
@@ -1439,6 +1504,8 @@ app_script: struct {
 	actions:    [dynamic]App_Script_Action, // the last collected list
 	live:       string,                     // script of the running session (heap), "" = none
 	live_exe:   string,                     // its exe (heap)
+	live_kind:  string,                     // its save_kind and home (app_script_load; heap)
+	live_home:  string,
 	in_overlay: bool,                       // an in-app action runs: Send_Keys queues
 	keys:       [dynamic]string,            // queued Send_Keys (heap)
 	env:        [dynamic]App_Script_Env,    // Set_Env calls of the live script, undone at its end
@@ -1489,12 +1556,15 @@ app_script_close :: proc() {
 }
 
 // The script's state (nil = none / it failed, logged). `fresh` reloads it even if it's the loaded one.
-app_script_load :: proc(path, exe: string, fresh := true) -> ^lua_State {
+// save_kind: SAVE_DIR = APP/savedata/<save_kind>/<its folder>/.
+// home = the folder the script works for (PLUGIN_DIR, SAVE_DIR's name); "" = the script's own folder.
+app_script_load :: proc(path, exe: string, fresh := true, save_kind := "apps", home := "") -> ^lua_State {
 	if path == "" do return nil
 	if !fresh && app_script.L != nil && app_script.path == path do return app_script.L
 	path, exe := strings.clone(path, context.temp_allocator), strings.clone(exe, context.temp_allocator)
+	home := strings.clone(home != "" ? home : filepath.dir(path), context.temp_allocator)
 	app_script_close()
-	L, err := lua_saber_state(path, filepath.dir(path), save_kind = "apps")
+	L, err := lua_saber_state(path, home, save_kind = save_kind)
 	if L == nil {
 		plugin_logf("app script %s: %s", path, err)
 		set_status("%s: %s", filepath.base(filepath.dir(path)), err)
@@ -1506,7 +1576,7 @@ app_script_load :: proc(path, exe: string, fresh := true) -> ^lua_State {
 	lua_getglobal(L, "APP")
 	app_script.name = strings.clone(lua_field_string(L, -1, "name"))
 	lua_pop(L, 1)
-	if app_script.name == "" do app_script.name = strings.clone(filepath.base(filepath.dir(path)))
+	if app_script.name == "" do app_script.name = strings.clone(filepath.base(home))
 	app_script.path = strings.clone(path)
 	app_script.L = L
 	return L
@@ -1528,14 +1598,16 @@ app_script_pcall :: proc(L: ^lua_State, nargs, nresults: c.int, what: string) ->
 // Before an app starts: loads its script (if any), runs preconfig and remembers it for the overlay.
 // `g` = the game it is about to play (external emulators), nil = opened on its own. args = the
 // arguments preconfig returned for this start (temp; "" = none).
-app_script_begin :: proc(exe, toml_dir: string, g: ^Game = nil) -> (args: string) {
+app_script_begin :: proc(exe, toml_dir: string, g: ^Game = nil, save_kind := "apps", home := "") -> (args: string) {
 	app_script_end()
 	path := app_script_find(exe, toml_dir)
 	if path == "" do return
-	L := app_script_load(path, exe)
+	L := app_script_load(path, exe, save_kind = save_kind, home = home)
 	if L == nil do return
 	app_script.live = strings.clone(path)
 	app_script.live_exe = strings.clone(exe)
+	app_script.live_kind = strings.clone(save_kind)
+	app_script.live_home = strings.clone(home)
 	top := lua_gettop(L)
 	defer lua_settop(L, top)
 	lua_getglobal(L, "APP")
@@ -1560,6 +1632,14 @@ app_script_push_ctx :: proc(L: ^lua_State, exe: string, g: ^Game) {
 		push_field(L, "platform", RETRO_PLATFORM_DIR[g.platform])
 		push_field(L, "title", g.title)
 		push_field(L, "serial", g.disc_serial)
+		if game_is_pc(g) {
+			// a PC game played through a launcher mod: the game's own exe and its folder
+			game_exe := ""
+			if p, has := resolve_launch_exe(g); has do game_exe, _ = filepath.abs(p, context.temp_allocator)
+			push_field(L, "game_exe", game_exe)
+			game_dir := game_exe != "" ? filepath.dir(game_exe) : g.root
+			push_field(L, "game_dir", game_dir)
+		}
 		ext_emu_push_mods(L, g)
 		ext_emu_push_content(L, g)
 	}
@@ -1623,7 +1703,9 @@ ext_emu_push_mods :: proc(L: ^lua_State, g: ^Game) {
 app_script_end :: proc() {
 	delete(app_script.live)
 	delete(app_script.live_exe)
-	app_script.live, app_script.live_exe = "", ""
+	delete(app_script.live_kind)
+	delete(app_script.live_home)
+	app_script.live, app_script.live_exe, app_script.live_kind, app_script.live_home = "", "", "", ""
 	app_script_close()
 	for k in app_script.keys do delete(k)
 	clear(&app_script.keys)
@@ -1680,10 +1762,15 @@ app_script_run :: proc(i: int) -> string {
 	return ""
 }
 
+// The running session's script state (kept from preconfig; loaded again the same way if it was closed).
+app_script_live_load :: proc() -> ^lua_State {
+	return app_script_load(app_script.live, app_script.live_exe, fresh = false, save_kind = app_script.live_kind, home = app_script.live_home)
+}
+
 // The running session's in-app actions, from the overlay: loads the live script (kept from preconfig).
 app_script_live_actions :: proc() -> int {
 	if app_script.live == "" do return 0
-	if app_script_load(app_script.live, app_script.live_exe, fresh = false) == nil do return 0
+	if app_script_live_load() == nil do return 0
 	return app_script_collect("in_app_actions")
 }
 
@@ -1691,7 +1778,7 @@ app_script_live_actions :: proc() -> int {
 // from the live state; false when there is no script or it fails.
 app_script_live_flag :: proc(field: cstring) -> bool {
 	if app_script.live == "" do return false
-	L := app_script_load(app_script.live, app_script.live_exe, fresh = false)
+	L := app_script_live_load()
 	if L == nil do return false
 	top := lua_gettop(L)
 	defer lua_settop(L, top)
@@ -1938,8 +2025,11 @@ run_session :: proc(pi: platforms.Proc_Info, kind: Launch_Kind, title, exe_name:
 		}
 		platforms.hide_for_child()
 		vcursor_update()
-		// the virtual cursor needs a smooth rate; otherwise idle at POLL_MS
-		platforms.msg_wait(s.handle, vcursor.on ? VCURSOR_POLL_MS : POLL_MS)
+		// the virtual cursor needs a smooth rate; otherwise idle at POLL_MS. Wait on the root process
+		// only while it runs: an exited one stays signalled, and the loop would spin (launchers that
+		// start the game and quit, games that restart themselves)
+		root := platforms.proc_alive(s.handle) ? s.handle : nil
+		platforms.msg_wait(root, vcursor.on ? VCURSOR_POLL_MS : POLL_MS)
 		free_all(context.temp_allocator)
 	}
 

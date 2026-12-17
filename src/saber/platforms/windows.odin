@@ -1122,7 +1122,8 @@ ws_close :: proc(conn: Ws_Conn) {
 Proc_Info :: win.PROCESS_INFORMATION
 Proc_Handle :: win.HANDLE
 
-spawn_process :: proc(exe, cmd, work_dir: string) -> (win.PROCESS_INFORMATION, bool) {
+// no_console: a console program gets no console window (its own windows show as usual).
+spawn_process :: proc(exe, cmd, work_dir: string, no_console := false) -> (win.PROCESS_INFORMATION, bool) {
 	cmd_w := win.utf8_to_wstring(cmd) // CreateProcessW may write to the command line buffer
 	si := win.STARTUPINFOW{cb = size_of(win.STARTUPINFOW), dwFlags = win.STARTF_USESHOWWINDOW, wShowWindow = u16(win.SW_SHOWNORMAL)}
 	pi: win.PROCESS_INFORMATION
@@ -1132,7 +1133,7 @@ spawn_process :: proc(exe, cmd, work_dir: string) -> (win.PROCESS_INFORMATION, b
 		nil,
 		nil,
 		false,
-		win.CREATE_UNICODE_ENVIRONMENT,
+		win.CREATE_UNICODE_ENVIRONMENT | (no_console ? win.CREATE_NO_WINDOW : 0),
 		nil,
 		work_dir != "" ? win.utf8_to_wstring(work_dir) : nil,
 		&si,
@@ -2037,6 +2038,12 @@ dir_link_target :: proc(path: string) -> (target: string, ok: bool) {
 dir_unlink :: proc(path: string) -> bool {
 	if _, ok := dir_link_target(path); !ok do return false
 	return bool(win.RemoveDirectoryW(win.utf8_to_wstring(path)))
+}
+
+// A hard link: `link` becomes another name of the file `target` (same NTFS volume only; nothing is
+// copied, and the file stays until both names are gone).
+file_link :: proc(link, target: string) -> bool {
+	return bool(win.CreateHardLinkW(win.utf8_to_wstring(link), win.utf8_to_wstring(target), nil))
 }
 
 // Presses a key combination in the foreground window, Qt / menu style: "F10", "Ctrl+P", "Ctrl+,",

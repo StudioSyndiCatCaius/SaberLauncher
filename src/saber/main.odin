@@ -194,7 +194,8 @@ main :: proc() {
 }
 
 // `Saber.exe --play-disc F` boots the console disc in F: right away;
-// `Saber.exe --play-rom F:\game.nes` the ROM game at that path (drive or library).
+// `Saber.exe --play-rom F:\game.nes` the ROM game at that path (drive or library);
+// `Saber.exe --play-game "APP\games\<Game>"` a GAMES tab game by its folder or title.
 play_disc_from_args :: proc() {
 	args := os.args
 	// --channel <folder>: open that channel (APP/channels/<folder>) right away
@@ -204,6 +205,24 @@ play_disc_from_args :: proc() {
 		if chan.start_req < 0 do set_status("No channel %s", args[i + 1])
 	}
 	for i in 1 ..< len(args) - 1 {
+		// --play-game <folder | folder name | title>: a GAMES tab game (APP\games\<Game>)
+		if args[i] == "--play-game" && args[i + 1] != "" {
+			key :: proc(p: string) -> string {
+				full, _ := filepath.abs(p, context.temp_allocator)
+				full, _ = strings.replace_all(full, "/", "\\", context.temp_allocator)
+				return strings.trim_right(full, "\\")
+			}
+			want := key(args[i + 1])
+			for &g, gi in app.library_games {
+				if eq_fold(key(g.root), want) || eq_fold(filepath.base(key(g.root)), args[i + 1]) || eq_fold(g.title, args[i + 1]) {
+					app.selected_lib = gi
+					activate_item(.Library, gi)
+					return
+				}
+			}
+			set_status("No game %s in the library", args[i + 1])
+			continue
+		}
 		if args[i] == "--play-rom" && args[i + 1] != "" {
 			for &g, gi in app.drive_games {
 				if g.rom_path != "" && eq_fold(g.rom_path, args[i + 1]) {

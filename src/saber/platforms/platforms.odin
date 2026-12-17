@@ -100,7 +100,7 @@ import "core:strings"
 //   ws_close(conn: Ws_Conn)
 //
 // Processes (library.odin sessions)
-//   spawn_process(exe, cmd, work_dir: string) -> (Proc_Info, bool)
+//   spawn_process(exe, cmd, work_dir: string, no_console := false) -> (Proc_Info, bool)
 //   spawn_hidden(exe, cmd, work_dir: string) -> (Proc_Info, bool)
 //   proc_handle(pi: Proc_Info) -> Proc_Handle
 //   proc_pid(pi: Proc_Info) -> u32
@@ -159,6 +159,7 @@ import "core:strings"
 //   dir_link(link, target: string) -> bool
 //   dir_link_target(path: string) -> (target: string, ok: bool)
 //   dir_unlink(path: string) -> bool
+//   file_link(link, target: string) -> bool   a hard link (same volume)
 
 // CD / DVD sector sizes: user data (ISO9660) and raw (2352 bytes with sync / header / EDC / ECC).
 ISO_SECTOR :: 2048
