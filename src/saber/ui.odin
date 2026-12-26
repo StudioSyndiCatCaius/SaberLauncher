@@ -469,7 +469,7 @@ draw_footer :: proc(w, h: f32) {
 	case pview.open: // so does a plugin view
 	case explorer.open: explorer_hints(w, h)
 	case app.power_open, game_menu.open, home_menu.open, bios_menu.open, app_menu.open: draw_hints(w, h, []Hint{{"A", "Select"}, {"B", "Back"}})
-	case chan.preview: draw_hints(w, h, []Hint{{"A", chan.preview_btn == 1 ? "Start" : "Back"}, {"B", "Back"}})
+	case chan.preview: draw_hints(w, h, []Hint{{"A", CHANNEL_PREVIEW_LABELS[chan.preview_btn]}, {"B", "Back"}})
 	case bkg_picker.open: draw_hints(w, h, []Hint{{"A", "Set Background"}, {"B", "Back"}})
 	case device_menu.open: draw_hints(w, h, []Hint{{"LEFT / RIGHT", "Change"}, {"A", "Select"}, {"B", "Back"}})
 	case mods_menu.open: draw_hints(w, h, []Hint{{"A", mods_menu.tab == 0 ? "Toggle" : "Use Preset"}, {"LB / RB", "Tabs"}, {"B", "Back"}})
@@ -497,8 +497,16 @@ draw_footer :: proc(w, h: f32) {
 		} else {
 			draw_hints(w, h, []Hint{{"A", "Actions"}, {"B", "Home"}, {"Y", "Get Plugins"}, {"LB / RB", "Menus"}})
 		}
+	case app.screen == .Channels && app.channels_page == 1:
+		cp := channel_store_selected()
+		a_label := cp == nil ? "Refresh" : channel_store_action_label(cp)
+		if cp != nil && channel_store_can_remove(cp) {
+			draw_hints(w, h, []Hint{{"A", a_label}, {"X", "Remove"}, {"B", "Channels"}, {"Y", "Installed"}, {"LB / RB", "Menus"}})
+		} else {
+			draw_hints(w, h, []Hint{{"A", a_label}, {"B", "Channels"}, {"Y", "Installed"}, {"LB / RB", "Menus"}})
+		}
 	case app.screen == .Channels:
-		draw_hints(w, h, []Hint{{"A", "Open"}, {"B", "Home"}, {"Y", "Rescan"}, {"LB / RB", "Menus"}})
+		draw_hints(w, h, []Hint{{"A", "Open"}, {"B", "Home"}, {"Y", "Get Channels"}, {"LB / RB", "Menus"}})
 	case app.screen == .Settings: settings_draw_hints(w, h)
 	case app.screen == .Main:
 		draw_hints(w, h, []Hint{{"A", "Play"}, {"X", "Actions"}, {"Y", "Rescan"}, {"SELECT", "Options"}, {"LB / RB", "Menus"}, {"START", "Power"}})

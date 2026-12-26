@@ -49,6 +49,7 @@ App :: struct {
 	plugin_focus:    int, // 0 = plugin list, 1 = actions
 	plugin_page:     int, // 0 = installed, 1 = GET PLUGINS (store)
 	apps_page:       int, // 0 = app grid, 1 = GET APPS (store)
+	channels_page:   int, // 0 = channel grid, 1 = GET CHANNELS (store)
 	plugin_delete_armed: bool, // "Delete Plugin" pressed once
 	scroll:          [Screen]f32,
 	status_buf:      [256]u8,
@@ -163,6 +164,7 @@ main :: proc() {
 		input_poll()
 		online_update()
 		app_store_update()
+		channel_store_update()
 		update_poll()
 		handle_app_input()
 
@@ -529,6 +531,7 @@ handle_app_input :: proc() {
 		else do app.plugin_focus = 0
 		sfx_back()
 	case input.cancel && app.screen == .Apps && app.apps_page == 1: apps_toggle_page()
+	case input.cancel && app.screen == .Channels && app.channels_page == 1: channels_toggle_page()
 	case input.cancel && app.screen == .Library && lib_rail.focus:
 		lib_rail.focus = false // back to the grid
 		sfx_back()
@@ -549,6 +552,8 @@ handle_app_input :: proc() {
 		plugins_toggle_page()
 	} else if input.extra && app.screen == .Apps {
 		apps_toggle_page()
+	} else if input.extra && app.screen == .Channels {
+		channels_toggle_page()
 	} else if input.extra && app.screen == .Library && len(app.library_games) > 0 {
 		lib_rail_toggle() // Y = platform filter rail; Rescan lives in the actions menu
 	} else if input.extra && app.screen != .Settings { // Settings: Y = next section

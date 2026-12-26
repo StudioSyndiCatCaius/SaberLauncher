@@ -46,9 +46,11 @@ package saber
 //
 // Select / Esc opens the Home menu (Resume, Restart, Close): the channel never gets that button.
 //
-// The preview's Update button starts the channel that installed this one (its .saber_shop marker's
-// updater=, default the Channel Shop) with the global CHANNEL_ARGS = {update = "<folder>"}; that channel
-// updates it and closes itself. Without a marker (hand-made, dev) the button only says why it can't.
+// New channels come from GET CHANNELS (Y on the CHANNELS tab, channel_store.odin), which leaves a
+// .saber_shop marker in what it installs. The preview's Update button downloads a marked channel again
+// from there. A marker with updater=<folder> names another channel that updates it instead: it is started
+// with the global CHANNEL_ARGS = {update = "<folder>"}. Without a marker (hand-made, dev) the button only
+// says why it can't.
 
 import "base:runtime"
 import "core:c"
@@ -71,7 +73,8 @@ Channel :: struct {
 	bgm:         string, // music path, "" = none
 	jingle:      string, // preview jingle path, "" = none
 	background:  string, // info.toml background= (full path), drawn under frame(); "" = none
-	updater:     string, // folder of the channel that updates it (.saber_shop marker); "" = not updatable here
+	source:      string, // "owner/repo@branch" it was installed from (.saber_shop marker); "" = put there by hand
+	updater:     string, // the marker's updater=: another channel updates it; "" = GET CHANNELS does
 	thumb:       rl.Texture2D,
 	has_thumb:   bool,
 	logo:        rl.Texture2D,
@@ -84,8 +87,10 @@ CHANNEL_COLS :: 4
 CHANNEL_SLOTS :: 12 // empty slots fill the grid up to this, like the Wii menu
 CHANNEL_ASPECT :: 0.6 // tile height / width
 CHANNEL_BGM_WAIT :: 0.35
-CHANNEL_MARKER :: ".saber_shop" // written by the Channel Shop into the channels it installs
-CHANNEL_UPDATER :: "ChannelShop" // the marker's default updater=
+CHANNEL_MARKER :: ".saber_shop" // left by GET CHANNELS in the channels it installs (name from the old Channel Shop)
+CHANNEL_SHOP_OLD :: "ChannelShop" // the old Channel Shop channel, replaced by GET CHANNELS: never listed
+
+CHANNEL_PREVIEW_LABELS := [3]string{"Back", "Update", "Start"} // chan.preview_btn
 
 Channel_Menu_Row :: enum {
 	Resume,
@@ -188,6 +193,7 @@ channels_scan :: proc() {
 	slice.sort_by(fis, proc(a, b: os.File_Info) -> bool { return ascii_lower(a.name, context.temp_allocator) < ascii_lower(b.name, context.temp_allocator) })
 	for fi in fis {
 		if fi.type != .Directory do continue
+		if eq_fold(fi.name, CHANNEL_SHOP_OLD) do continue
 		if !os.exists(tjoin({fi.fullpath, "channel.lua"})) do continue
 		ch := Channel{folder = strings.clone(fi.name), dir = strings.clone(fi.fullpath)}
 		// basic info comes from info.toml, so nothing of the channel runs before it's started
@@ -204,8 +210,8 @@ channels_scan :: proc() {
 		}
 		if ch.name == "" do ch.name = strings.clone(fi.name)
 		if mark, err := os.read_entire_file(tjoin({fi.fullpath, CHANNEL_MARKER}), context.temp_allocator); err == nil {
-			ini_str(string(mark), "updater", &ch.updater)
-			if ch.updater == "" do ch.updater = strings.clone(CHANNEL_UPDATER)
+			if !ini_str(string(mark), "source", &ch.source, true) do ch.source = strings.clone("?")
+			if up, _ := ini_get(string(mark), "updater"); !eq_fold(up, CHANNEL_SHOP_OLD) do ch.updater = strings.clone(up)
 		}
 		channel_load_assets(&ch)
 		append(&chan.list, ch)
@@ -334,6 +340,7 @@ channels_free_list :: proc() {
 		delete(ch.bgm)
 		delete(ch.jingle)
 		delete(ch.background)
+		delete(ch.source)
 		delete(ch.updater)
 	}
 	clear(&chan.list)
@@ -440,7 +447,29 @@ draw_channel_thumb :: proc(ch: ^Channel, r: rl.Rectangle, radius: f32, alpha: f3
 // ---------------------------------------------------------------------------
 // The CHANNELS tab
 
+// Y flips between the channels and GET CHANNELS (the channel store).
+channels_toggle_page :: proc() {
+	app.channels_page = 1 - app.channels_page
+	store.armed = -1
+	if app.channels_page == 1 {
+		store_on_open()
+		sfx_click()
+	} else {
+		chan.rescan_req = true // picks up folders added by hand meanwhile
+		sfx_back()
+	}
+}
+
+// "CHANNELS 5   GET CHANNELS (Y)"
+draw_channels_tabs :: proc(y: f32) {
+	if draw_page_tabs(y, {fmt.tprintf("CHANNELS  %d", len(chan.list)), "GET CHANNELS"}, app.channels_page) do channels_toggle_page()
+}
+
 handle_channels_input :: proc() {
+	if app.channels_page == 1 {
+		handle_channel_store_input()
+		return
+	}
 	n := len(chan.list)
 	if n == 0 do return
 	nav_grid(&chan.sel, n, CHANNEL_COLS)
@@ -448,8 +477,12 @@ handle_channels_input :: proc() {
 }
 
 draw_channels :: proc(w, h: f32) {
+	if app.channels_page == 1 {
+		draw_channel_store(w, h)
+		return
+	}
 	top := f32(HEADER_H + 28)
-	draw_heading("CHANNELS", len(chan.list), top)
+	draw_channels_tabs(top)
 	grid_top := top + 40
 	info_h: f32 = 86
 	bottom := h - FOOTER_H - 20 - info_h
@@ -516,7 +549,7 @@ draw_channels :: proc(w, h: f32) {
 	iy := bottom + 18
 	if n == 0 {
 		draw_t_center("No channels yet", w * 0.5, iy, 26, COL_TEXT)
-		draw_t_center("Add a folder with a channel.lua to APP/channels, then press Y.", w * 0.5, iy + 38, 16, COL_MUTED)
+		draw_t_center("Press Y to get some, or add a folder with a channel.lua to APP/channels.", w * 0.5, iy + 38, 16, COL_MUTED)
 		return
 	}
 	ch := &chan.list[sel]
@@ -568,13 +601,18 @@ channel_preview_press :: proc(btn: int) {
 	}
 }
 
-// Update: starts the channel's updater (the Channel Shop) with CHANNEL_ARGS = {update = its folder}.
+// Update: GET CHANNELS downloads it again (channel_store_update_req), or the marker's updater= channel is
+// started with CHANNEL_ARGS = {update = its folder}.
 channel_update_req :: proc(i: int) {
 	if i < 0 || i >= len(chan.list) do return
 	ch := &chan.list[i]
-	if ch.updater == "" {
-		set_status("%s wasn't installed from the Channel Shop, so it can't be updated here.", ch.name)
+	if ch.source == "" {
+		set_status("%s wasn't installed from GET CHANNELS, so it can't be updated here.", ch.name)
 		sfx_back()
+		return
+	}
+	if ch.updater == "" {
+		channel_store_update_req(ch)
 		return
 	}
 	for u, j in chan.list {
@@ -637,7 +675,7 @@ draw_channel_preview :: proc(w, h: f32) {
 		{banner.x + banner.width - btn_w, by, btn_w, btn_h},
 	}
 	ids := [3]string{"chan-back", "chan-update", "chan-start"}
-	labels := [3]string{"Back", "Update", "Start"}
+	labels := CHANNEL_PREVIEW_LABELS
 	live := chan.preview && t > 0.9
 	for r, b in rects {
 		if live && mouse_over(r, true) do chan.preview_btn = b

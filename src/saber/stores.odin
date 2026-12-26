@@ -15,12 +15,13 @@ import mz "../minizip"
 import rl "vendor:raylib"
 import "platforms"
 
-// Plugin / app store (PLUGINS > GET PLUGINS, APPS > GET APPS): installs single plugins and apps
-// from GitHub repos.
+// Plugin / app / channel store (PLUGINS > GET PLUGINS, APPS > GET APPS, CHANNELS > GET CHANNELS):
+// installs single plugins, apps and channels from GitHub repos.
 //
 // Repos come from `public/pluginrepos.lua` (`public_string_list`), a Lua list of
 // `https://github.com/<owner>/<repo>`, optionally `/tree/<branch>`, or just `<owner>/<repo>`. In a repo, `Plugins/<name>/plugin.lua` (or a top-level `<name>/plugin.lua`)
-// is one plugin and `Apps/<name>/app.lua` is one app (installed by app_store.odin).
+// is one plugin and `Apps/<name>/app.lua` is one app (installed by app_store.odin) and
+// `Channels/<name>/channel.lua` one channel (channel_store.odin).
 //
 // Refresh = one GitHub API call per repo (git/trees, recursive), plus plugin.lua (name, version,
 // author, description) and icon.png of each plugin from raw.githubusercontent.com.
@@ -46,6 +47,7 @@ Store_State :: enum {
 Store_Kind :: enum {
 	Plugin,
 	App,
+	Channel,
 }
 
 Store_Plugin :: struct {
@@ -60,11 +62,16 @@ Store_Plugin :: struct {
 	description: string,
 	icon:        rl.Texture2D,
 	has_icon:    bool,
-	thumb:       rl.Texture2D, // apps: screenshot (thumb.png/.jpg or `thumb` URL)
+	thumb:       rl.Texture2D, // apps: screenshot (thumb.png/.jpg or `thumb` URL); channels: thumbnail / logo picture
 	has_thumb:   bool,
 	packed_art:  [2]bool,      // icon / thumb ship in the repo folder (wins over URLs in app.lua)
+	listed:      bool,         // shown in the store (channels: once their info.toml was read and isn't private)
 	state:       Store_State,
 	err:         string,
+	// channels (channel_store.odin)
+	art:         string,       // repo path of the tile art, "" = none
+	shader:      Thumb_Shader, // art that is a live .glsl thumbnail
+	staged:      bool,         // every file is here, waiting to be moved into APP/channels
 	// install progress
 	queue:       [dynamic]string,
 	done:        int,
@@ -85,7 +92,9 @@ store: struct {
 	repos:   [dynamic]Store_Repo,
 	plugins: [dynamic]Store_Plugin,
 	sel:     [Store_Kind]int, // per page: 0 = Refresh row, 1.. = entries of that kind
-	armed:   int,              // app removal: store index waiting for the second X, -1 = none
+	infos:   int,              // channel info.toml requests still running
+	want:    string,           // channel folder to update once the lists are in (a channel's Update button)
+	armed:   int,              // app / channel removal: store index waiting for the second X, -1 = none
 	message: string,
 }
 
@@ -131,6 +140,8 @@ store_clear :: proc() {
 		delete(p.err)
 		if p.has_icon do rl.UnloadTexture(p.icon)
 		if p.has_thumb do rl.UnloadTexture(p.thumb)
+		delete(p.art)
+		thumb_shader_unload(&p.shader)
 	}
 	clear(&store.plugins)
 	for r in store.repos {
@@ -147,11 +158,18 @@ store_set_message :: proc(format: string, args: ..any) {
 	store.message = fmt.aprintf(format, ..args)
 }
 
-store_refresh :: proc() {
+// "3 plugin(s), 6 app(s), 5 channel(s) in 1 repo(s)", once every repo has answered.
+store_count_message :: proc() {
+	if store.pending > 0 do return
+	store_set_message("%d plugin(s), %d app(s), %d channel(s) in %d repo(s)", store_count(.Plugin), store_count(.App), store_count(.Channel), len(store.repos))
+}
+
+// False when it can't reload now (an install is running).
+store_refresh :: proc() -> bool {
 	for &p in store.plugins {
 		if p.state == .Installing {
 			set_status("Wait for %s to finish installing", p.name)
-			return
+			return false
 		}
 	}
 	store_clear()
@@ -159,6 +177,9 @@ store_refresh :: proc() {
 	store.loaded = true
 	store.sel = {}
 	store.armed = -1
+	store.infos = 0
+	delete(store.want)
+	store.want = ""
 	seen := make(map[string]bool, allocator = context.temp_allocator)
 	{
 		for line in public_string_list("pluginrepos.lua", "") {
@@ -172,11 +193,11 @@ store_refresh :: proc() {
 	}
 	if len(store.repos) == 0 {
 		store_set_message("No repos: add GitHub links to public/pluginrepos.lua")
-		return
+		return true
 	}
 	if !online_enabled() {
-		store_set_message("Turn on Online Mode (Settings) to browse plugins")
-		return
+		store_set_message("Turn on Online Mode (Settings) to browse the store")
+		return true
 	}
 	store.pending = len(store.repos)
 	store_set_message("Loading %d repo(s)...", len(store.repos))
@@ -184,12 +205,13 @@ store_refresh :: proc() {
 		url := fmt.tprintf("https://api.github.com/repos/%s/%s/git/trees/%s?recursive=1", r.owner, r.name, r.branch)
 		http_start_native(url, "", store_on_tree, {store.gen, i})
 	}
+	return true
 }
 
 store_on_tree :: proc(req: ^Http_Request) {
 	if req.user[0] != store.gen do return
 	store.pending -= 1
-	defer if store.pending == 0 do store_set_message("%d plugin(s), %d app(s) in %d repo(s)", store_count(.Plugin), store_count(.App), len(store.repos))
+	defer store_count_message()
 	repo := &store.repos[req.user[1]]
 	if !req.ok {
 		repo.err = strings.clone(req.status == 403 ? "GitHub rate limit reached, try again later" : req.err)
@@ -199,6 +221,7 @@ store_on_tree :: proc(req: ^Http_Request) {
 	// {"tree": [{"path": ..., "type": "blob" | "tree", ...}]}; json.parse, not unmarshal (no reflection code in the exe)
 	Entry :: struct {
 		path, kind: string,
+		empty:      bool,
 	}
 	root, perr := json.parse(req.body, allocator = context.temp_allocator)
 	nodes, _ := root.(json.Object)["tree"].(json.Array)
@@ -215,9 +238,14 @@ store_on_tree :: proc(req: ^Http_Request) {
 		o, _ := n.(json.Object)
 		path, _ := o["path"].(json.String)
 		kind, _ := o["type"].(json.String)
-		append(&t.tree, Entry{path, kind})
+		empty := false
+		#partial switch v in o["size"] {
+		case json.Float:   empty = v == 0
+		case json.Integer: empty = v == 0
+		}
+		append(&t.tree, Entry{path, kind, empty})
 	}
-	// Plugins/<name>/plugin.lua, <name>/plugin.lua (older repos), Apps/<name>/app.lua
+	// Plugins/<name>/plugin.lua, <name>/plugin.lua (older repos), Apps/<name>/app.lua, Channels/<name>/channel.lua
 	for e in t.tree {
 		if e.kind != "blob" do continue
 		parts := strings.split(e.path, "/", context.temp_allocator)
@@ -226,10 +254,11 @@ store_on_tree :: proc(req: ^Http_Request) {
 		case len(parts) == 2 && parts[1] == "plugin.lua" && !eq_fold(parts[0], "plugins") && !eq_fold(parts[0], "apps"): kind = .Plugin
 		case len(parts) == 3 && eq_fold(parts[0], "plugins") && parts[2] == "plugin.lua": kind = .Plugin
 		case len(parts) == 3 && eq_fold(parts[0], "apps") && parts[2] == "app.lua": kind = .App
+		case len(parts) == 3 && eq_fold(parts[0], "channels") && parts[2] == "channel.lua" && !e.empty: kind = .Channel // an empty one is a placeholder
 		case:
 			continue
 		}
-		p := Store_Plugin{kind = kind, repo = req.user[1], folder = strings.clone(parts[len(parts) - 2])}
+		p := Store_Plugin{kind = kind, repo = req.user[1], folder = strings.clone(parts[len(parts) - 2]), listed = kind != .Channel}
 		p.prefix = strings.clone(e.path[:len(e.path) - len(parts[len(parts) - 1]) - 1])
 		p.name = strings.clone(p.folder)
 		has_icon := false
@@ -246,6 +275,10 @@ store_on_tree :: proc(req: ^Http_Request) {
 		p.packed_art = {has_icon, thumb != ""}
 		append(&store.plugins, p)
 		idx := len(store.plugins) - 1
+		if kind == .Channel {
+			channel_store_found(idx)
+			continue
+		}
 		http_start_native(store_raw_url(repo, e.path), "", store_on_meta, {store.gen, idx})
 		if has_icon {
 			http_start_native(store_raw_url(repo, fmt.tprintf("%s/icon.png", p.prefix)), store_art_cache(idx, "icon", ".png"), store_on_icon, {store.gen, idx})
@@ -364,25 +397,36 @@ store_installed :: proc(p: ^Store_Plugin) -> ^Plugin {
 }
 
 store_is_installed :: proc(p: ^Store_Plugin) -> bool {
-	return p.kind == .App ? app_store_installed(p) : store_installed(p) != nil
+	switch p.kind {
+	case .App:     return app_store_installed(p)
+	case .Channel: return channel_by_folder(p.folder) != nil
+	case .Plugin:
+	}
+	return store_installed(p) != nil
 }
 
 store_count :: proc(kind: Store_Kind) -> int {
 	n := 0
-	for &p in store.plugins do if p.kind == kind do n += 1
+	for &p in store.plugins do if p.kind == kind && p.listed do n += 1
 	return n
 }
 
 // Store indices of one kind, in list order.
 store_list :: proc(kind: Store_Kind) -> []int {
 	out := make([dynamic]int, context.temp_allocator)
-	for &p, i in store.plugins do if p.kind == kind do append(&out, i)
+	for &p, i in store.plugins do if p.kind == kind && p.listed do append(&out, i)
 	return out[:]
 }
 
-// Where p's repo files are staged: .store/stage/<plugins|apps>/<folder>/<path inside the folder>.
+STORE_STAGE := [Store_Kind]string {
+	.Plugin  = "plugins",
+	.App     = "apps",
+	.Channel = "channels",
+}
+
+// Where p's repo files are staged: .store/stage/<plugins|apps|channels>/<folder>/<path inside the folder>.
 store_stage_dir :: proc(p: ^Store_Plugin) -> string {
-	return tjoin({store_dir(), "stage", p.kind == .App ? "apps" : "plugins", p.folder})
+	return tjoin({store_dir(), "stage", STORE_STAGE[p.kind], p.folder})
 }
 
 store_rel :: proc(p: ^Store_Plugin, repo_path: string) -> string {
@@ -393,13 +437,14 @@ store_install :: proc(idx: int) {
 	p := &store.plugins[idx]
 	if p.state == .Installing do return
 	if !online_enabled() {
-		set_status("Turn on Online Mode (Settings) to download %s", p.kind == .App ? "apps" : "plugins")
+		set_status("Turn on Online Mode (Settings) to download %s", STORE_STAGE[p.kind])
 		sfx_back()
 		return
 	}
 	clear(&p.queue)
 	for f in p.files do append(&p.queue, f)
 	p.done = 0
+	p.staged = false
 	p.state = .Installing
 	delete(p.step)
 	p.step = ""
@@ -411,8 +456,11 @@ store_install :: proc(idx: int) {
 store_next_file :: proc(idx: int) {
 	p := &store.plugins[idx]
 	if len(p.queue) == 0 {
-		if p.kind == .App do app_store_staged(idx)
-		else do store_finish_install(p)
+		switch p.kind {
+		case .App:     app_store_staged(idx)
+		case .Channel: p.staged = true // channel_store_update moves them in
+		case .Plugin:  store_finish_install(p)
+		}
 		return
 	}
 	f := pop(&p.queue)
@@ -435,12 +483,12 @@ store_on_file :: proc(req: ^Http_Request) {
 	store_next_file(req.user[1])
 }
 
-store_finish_install :: proc(p: ^Store_Plugin) {
+// Moves the staged files into dest (files the repo doesn't have are kept); false = failed, p says why.
+store_move_staged :: proc(p: ^Store_Plugin, dest: string) -> bool {
 	stage := store_stage_dir(p)
-	dest_root := path_join({app.exe_dir, "plugins"})
 	for f in p.files {
 		rel := store_rel(p, f)
-		dst := path_join({dest_root, p.folder, rel})
+		dst := path_join({dest, rel})
 		os.make_directory_all(filepath.dir(dst))
 		os.remove(dst)
 		if os.rename(path_join({stage, rel}), dst) != nil {
@@ -448,10 +496,16 @@ store_finish_install :: proc(p: ^Store_Plugin) {
 			delete(p.err)
 			p.err = fmt.aprintf("Couldn't write %s", dst)
 			set_status("%s: %s", p.name, p.err)
-			return
+			return false
 		}
 	}
 	os.remove_all(stage)
+	return true
+}
+
+store_finish_install :: proc(p: ^Store_Plugin) {
+	dest_root := path_join({app.exe_dir, "plugins"})
+	if !store_move_staged(p, path_join({dest_root, p.folder})) do return
 	repo := &store.repos[p.repo]
 	store_write_marker(tjoin({dest_root, p.folder}), repo)
 	p.state = .Installed
@@ -564,6 +618,7 @@ handle_store_click :: proc(i: int) {
 }
 
 store_plugin_status :: proc(p: ^Store_Plugin) -> string {
+	if p.kind == .Channel do return channel_store_status(p)
 	if p.kind == .App {
 		switch p.state {
 		case .Installing: return app_store_step_label(p)
@@ -601,15 +656,21 @@ store_repo_name :: proc(i: int) -> string {
 	return fmt.tprintf("%s/%s", store.repos[i].owner, store.repos[i].name)
 }
 
-// Each repo with how many plugins / apps it has (or its error), from y down to `bottom`.
+STORE_NOUN := [Store_Kind]string {
+	.Plugin  = "plugin",
+	.App     = "app",
+	.Channel = "channel",
+}
+
+// Each repo with how many plugins / apps / channels it has (or its error), from y down to `bottom`.
 draw_store_repos :: proc(kind: Store_Kind, x, y, iw, bottom: f32) {
 	y := y
 	for &repo, ri in store.repos {
 		if y > bottom - 40 do break
 		draw_t_fit(store_repo_name(ri), x, y, iw * 0.55, 16, COL_TEXT, false)
 		count := 0
-		for &p in store.plugins do if p.repo == ri && p.kind == kind do count += 1
-		note := repo.err != "" ? repo.err : store.pending > 0 ? "..." : fmt.tprintf("%d %s(s)", count, kind == .App ? "app" : "plugin")
+		for &p in store.plugins do if p.repo == ri && p.kind == kind && p.listed do count += 1
+		note := repo.err != "" ? repo.err : store.pending > 0 ? "..." : fmt.tprintf("%d %s(s)", count, STORE_NOUN[kind])
 		draw_t_fit(note, x + iw * 0.55, y, iw * 0.45, 16, repo.err != "" ? COL_ACCENT : COL_MUTED, false)
 		y += 26
 	}
@@ -1530,6 +1591,14 @@ draw_store_refresh_card :: proc(r: rl.Rectangle, hi: bool) {
 	draw_t_center(store.pending > 0 ? "Loading..." : "Reload the list", c.x, art.y + art.height * 0.72, 14, COL_MUTED)
 }
 
+// "Label      value" line of a detail panel; nothing for an empty value.
+draw_kv :: proc(label, value: string, x: f32, y: ^f32, w: f32, col := COL_TEXT) {
+	if value == "" do return
+	draw_t(label, x, y^, 15, COL_MUTED)
+	draw_t_fit(value, x + 110, y^ - 1, w - 110, 16, col, false)
+	y^ += 28
+}
+
 draw_app_store_detail :: proc(r: rl.Rectangle, idx: int) {
 	draw_panel(r, false, with_alpha(COL_PANEL_SOLID, 214))
 	x := r.x + 28
@@ -1582,12 +1651,7 @@ draw_app_store_detail :: proc(r: rl.Rectangle, idx: int) {
 		y += 10
 	}
 
-	kv :: proc(label, value: string, x: f32, y: ^f32, w: f32, col := COL_TEXT) {
-		if value == "" do return
-		draw_t(label, x, y^, 15, COL_MUTED)
-		draw_t_fit(value, x + 110, y^ - 1, w - 110, 16, col, false)
-		y^ += 28
-	}
+	kv :: draw_kv
 	linked := app_store_linked(p)
 	switch {
 	case p.link || linked: kv("Source", "Your installed copy (nothing is downloaded)", x, &y, iw)
