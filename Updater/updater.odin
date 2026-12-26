@@ -24,7 +24,7 @@ DEFAULT_REPO :: "StudioSyndiCatCaius/SaberLauncher" // override with repo= in Sa
 RELEASE_TAG :: "latest" // override with tag= in SaberUpdater.ini
 PLATFORM :: "Windows"   // asset SaberLauncher_<PLATFORM>.zip
 SELF_NAME :: "SaberUpdater.exe"
-UPDATABLE :: [?]string{"Saber.exe", "SaberFlasher.exe", SELF_NAME}
+UPDATABLE :: [?]string{"Saber.exe", "SaberBurner.exe", SELF_NAME}
 
 Release :: struct {
 	tag_name: string,
@@ -121,6 +121,14 @@ run :: proc() -> bool {
 		fmt.printfln("Installed: %s   Latest: (release has no version, comparing checksums)", local_version)
 	}
 	if rebuilt do fmt.println("The release was rebuilt since this install.")
+	// a program this install never got (an older updater didn't know it yet). Not for --check: a release
+	// without it, or someone who deleted it, would be told about an update forever
+	if cmp == 0 && !rebuilt && !has_arg("--check") {
+		for name in UPDATABLE do if !os.exists(join(dir, name)) {
+			fmt.printfln("%s is missing: installing it.", name)
+			rebuilt = true
+		}
+	}
 	if (cmp < 0 || (cmp == 0 && !rebuilt)) && !forced {
 		fmt.println("Saber is up to date.")
 		// Interactive runs may still reinstall the same (or older) release.
@@ -188,7 +196,7 @@ run :: proc() -> bool {
 		append(&names, name)
 	}
 	if len(names) == 0 {
-		fmt.eprintln("Zip contains none of Saber.exe, SaberFlasher.exe, SaberUpdater.exe")
+		fmt.eprintln("Zip contains none of Saber.exe, SaberBurner.exe, SaberUpdater.exe")
 		return false
 	}
 

@@ -5,9 +5,9 @@ AGENTS.md
 # release staging (release.bat)
 /dist/
 
-# Lua static lib build (rebuilt by src/Flasher/build.bat)
-/src/Flasher/lua/obj/
-/src/Flasher/lua/lua54_static.lib
+# Lua static lib build (rebuilt by src/Burner/build.bat)
+/src/Burner/lua/obj/
+/src/Burner/lua/lua54_static.lib
 
 # Odin/MSVC debug output
 *.pdb

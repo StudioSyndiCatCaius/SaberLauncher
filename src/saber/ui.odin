@@ -544,6 +544,7 @@ Card_Kind :: enum {
 	Pc,       // a self-contained PC game (_Saber folder + its exe)
 	Native,   // a ROM / disc the built-in libretro host plays
 	External, // a ROM that needs a separate emulator app
+	Steam,    // a game Steam starts (steam.odin)
 }
 
 CARD_KIND_COL := [Card_Kind]rl.Color {
@@ -551,6 +552,7 @@ CARD_KIND_COL := [Card_Kind]rl.Color {
 	.Pc       = {72, 204, 110, 255}, // green
 	.Native   = {74, 150, 240, 255}, // blue
 	.External = {232, 84, 84, 255},  // red
+	.Steam    = {56, 92, 176, 255},  // navy (lighter than the banner: it tints dark glass)
 }
 
 // A platform with no libretro core candidates is played by an external emulator app.
@@ -560,6 +562,7 @@ platform_external :: proc(p: Retro_Platform) -> bool {
 
 game_kind :: proc(g: ^Game) -> (Card_Kind, string) {
 	if g.bios_dir != "" do return .Other, "BIOS"
+	if game_is_steam(g) do return .Steam, "STEAM"
 	if g.platform == .None do return .Pc, "PC"
 	return platform_external(g.platform) ? .External : .Native, ascii_upper(RETRO_PLATFORM_DIR[g.platform], context.temp_allocator)
 }
@@ -640,7 +643,7 @@ draw_card :: proc(c: Card, r: rl.Rectangle, hi: bool, title_size: f32 = 17, alph
 		// art up to the edge hides the pane's outline: a hairline over it keeps the card's shape
 		rl.DrawRectangleRoundedLinesEx(pane, roundness(pane, RADIUS), 10, 1, fade_color(with_alpha(COL_TINT, 30), alpha))
 	}
-	if c.ribbon do draw_platform_ribbon(c.platform, img, alpha, app.settings.platform_banner, c.has_tex && !c.contain && inset < 6 ? art_r : 0)
+	if c.ribbon do draw_platform_ribbon(c.platform, img, alpha, app.settings.platform_banner, c.has_tex && !c.contain && inset < 6 ? art_r : 0, c.kind == .Steam)
 	if c.disc != "" {
 		// disc number: a small dark chip in the top-left corner (bottom-left under a top-left banner)
 		size: f32 = 11
@@ -995,7 +998,7 @@ draw_grid_page :: proc(s: Screen, heading, empty: string, w, h: f32) {
 	if s == .Apps {
 		draw_apps_tabs(top)
 	} else if lib && lib_rail.filtered {
-		draw_heading(fmt.tprintf("%s  ·  %s", heading, ascii_upper(platform_name(lib_rail.platform), context.temp_allocator)), n, top)
+		draw_heading(fmt.tprintf("%s  ·  %s", heading, ascii_upper(platform_name(lib_rail.platform, lib_rail.steam), context.temp_allocator)), n, top)
 	} else {
 		draw_heading(heading, n, top)
 	}
@@ -1094,7 +1097,7 @@ draw_detail :: proc(s: Screen, i: int, r: rl.Rectangle) {
 			y += br.height + 18
 		} else if g.has_logo {
 			hero := rl.Rectangle{x, y, iw, math.round(min(iw * 0.5, r.height * 0.24))}
-			detail_hero(hero, g.box, g.has_box, platform_style(g.platform).color, true)
+			detail_hero(hero, g.box, g.has_box, platform_style(g.platform, game_is_steam(g)).color, true)
 			draw_texture_contain(g.logo, {hero.x + 18, hero.y + 14, hero.width - 36, hero.height - 28})
 			y += hero.height + 18
 		}
@@ -1104,9 +1107,10 @@ draw_detail :: proc(s: Screen, i: int, r: rl.Rectangle) {
 		if g.bios_dir == "" {
 			// platform tile, its name, and the rest of the tags under it ("2004  ·  Disc 1 of 2")
 			th: f32 = 40
-			tw := platform_tile_w(g.platform, th)
-			draw_platform_tile(g.platform, {x, y, tw, th})
-			name := platform_name(g.platform)
+			steam := game_is_steam(g)
+			tw := platform_tile_w(g.platform, th, steam)
+			draw_platform_tile(g.platform, {x, y, tw, th}, steam)
+			name := platform_name(g.platform, steam)
 			rest := strings.trim_space(g.tags)
 			if eq_fold(rest, name) {
 				rest = ""

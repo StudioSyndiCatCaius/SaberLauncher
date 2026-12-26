@@ -1111,7 +1111,7 @@ dolphin_texture_mods :: proc(g: ^Game) -> bool {
 MODS_PC_DIR :: "pc"
 
 game_is_pc :: proc(g: ^Game) -> bool {
-	return g.platform == .None && g.bios_dir == ""
+	return g.platform == .None && g.bios_dir == "" && !game_is_steam(g)
 }
 
 // The game's folder in APP/mods (and APP/savedata/mods): its platform's, "pc" for PC games.

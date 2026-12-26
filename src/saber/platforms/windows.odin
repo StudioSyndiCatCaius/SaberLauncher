@@ -36,6 +36,14 @@ open_steam_big_picture :: proc() {
 	win.ShellExecuteW(nil, win.L("open"), win.L("steam://open/bigpicture"), nil, nil, win.SW_SHOWNORMAL)
 }
 
+// App id of the game Steam runs right now, 0 = none (Steam keeps it in the registry).
+steam_running_app :: proc() -> u32 {
+	id: u32
+	size := u32(size_of(id))
+	if win.RegGetValueW(win.HKEY_CURRENT_USER, win.L("Software\\Valve\\Steam"), win.L("RunningAppID"), win.RRF_RT_REG_DWORD, nil, &id, &size) != 0 do return 0
+	return id
+}
+
 sleep_ms :: proc(ms: u32) {
 	win.Sleep(ms)
 }

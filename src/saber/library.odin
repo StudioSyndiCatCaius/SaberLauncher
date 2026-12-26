@@ -26,6 +26,8 @@ Game :: struct {
 	play_bat:         string,
 	exe_name:         string,
 	launch_args:      string,
+	steam_appid:      string,         // != "": Steam has to start this game (steam.odin); platform stays .None
+	steam_library:    string,         // the drive's own Steam library folder holding it (steam_library=), may be ""
 	hide_console:     bool,           // saber.ini console=hide: a console program's window isn't shown
 	work_dir:         string,         // saber.ini workdir=: where the exe starts (relative = the game folder); "" = the game folder
 	records_path:     string,
@@ -98,6 +100,7 @@ game_from_folder :: proc(root: string, drive_label: string, from_drive: bool) ->
 		if v, found := ini_get(text, "serial"); found && v != "" do g.disc_serial = ascii_upper(v)
 		if v, found := ini_get(text, "platform"); found {
 			for p in Retro_Platform do if p != .None && eq_fold(RETRO_PLATFORM_DIR[p], v) do g.meta_platform = p
+			if eq_fold(v, STEAM_DIR) do steam_from_ini(&g, text)
 		}
 		// an installed disc / ROM (install.odin): played by the libretro host instead of an exe
 		if v, found := ini_get(text, "rom"); found && v != "" && g.meta_platform != .None {
@@ -187,6 +190,7 @@ resolve_launch_exe :: proc(g: ^Game) -> (path: string, ok: bool) {
 
 game_launch :: proc(g: ^Game) -> (ok: bool, err: string) {
 	if platform_external(g.platform) do return ext_emu_play(g)
+	if game_is_steam(g) do return steam_play(g)
 	// a PC game with a launcher mod on starts the mod's program instead (mods.odin, mods_pc)
 	if l, has := mods_pc_launcher(g); has do return pc_mod_play(g, l)
 	if g.platform != .None {
@@ -1934,12 +1938,15 @@ Session :: struct {
 	title:         string,
 	handle:        platforms.Proc_Handle,
 	pid:           u32,
+	steam_appid:   u32,    // != 0: started by Steam, which knows whether it still runs (steam.odin)
 	exe_name:      string, // also track stray processes with this name (launchers that re-spawn)
 	pids:          [MAX_TRACKED]u32,
 	pid_count:     int,
 	started:       f64,
 	main_hwnd:     platforms.Window_Handle,
 	seen_window:   bool,
+	steam_seen:    bool, // Steam said the game runs
+	window_at:     f64,  // when its first window showed
 	windowless_at: f64,
 	gone_at:       f64,
 	focus_tries:   int,
@@ -1972,7 +1979,7 @@ REFOCUS_SEC :: 1.0
 // Blocks until the launched program (and anything it spawned) is gone, or the
 // user leaves it from the Home-button overlay. Returns seconds spent, and whether
 // it was left running.
-run_session :: proc(pi: platforms.Proc_Info, kind: Launch_Kind, title, exe_name: string, watch: ^Boot_Watch = nil) -> (seconds: int, detached: bool) {
+run_session :: proc(pi: platforms.Proc_Info, kind: Launch_Kind, title, exe_name: string, watch: ^Boot_Watch = nil, steam_appid: u32 = 0) -> (seconds: int, detached: bool) {
 	// own copies: the loop below frees the temp allocator the caller's may live in
 	title, exe_name := strings.clone(title), strings.clone(exe_name)
 	defer delete(title)
@@ -1984,9 +1991,12 @@ run_session :: proc(pi: platforms.Proc_Info, kind: Launch_Kind, title, exe_name:
 		pid      = platforms.proc_pid(pi),
 		exe_name = exe_name,
 		started  = rl.GetTime(),
+		steam_appid = steam_appid,
 	}
-	s.pids[0] = s.pid
-	s.pid_count = 1
+	if s.pid != 0 { // Steam's games have no process of ours to start from
+		s.pids[0] = s.pid
+		s.pid_count = 1
+	}
 	defer platforms.proc_release(pi)
 
 	defer splash_end()
@@ -2060,6 +2070,7 @@ session_boot_failed :: proc(s: ^Session, w: ^Boot_Watch, now: f64) -> bool {
 session_tick :: proc(s: ^Session, now: f64) -> bool {
 	session_refresh_pids(s)
 	if s.pid_count == 0 {
+		if steam_session_on(s, now) do return false
 		if s.gone_at == 0 do s.gone_at = now
 		return now - s.gone_at >= EXIT_GRACE
 	}
@@ -2068,12 +2079,14 @@ session_tick :: proc(s: ^Session, now: f64) -> bool {
 	hwnd := platforms.pids_main_window(s.pids[:s.pid_count])
 	if hwnd != nil {
 		s.main_hwnd = hwnd
+		if !s.seen_window do s.window_at = now
 		s.seen_window = true
 		s.windowless_at = 0
 		// Without Explorer nobody hands focus to a new window; exclusive-fullscreen
 		// games render black or flicker if they start in the background.
 		fg := platforms.foreground_window()
-		if now - s.started < FOCUS_WINDOW_SEC && !session_owns_window(s, fg) && s.focus_tries < 20 {
+		since := s.steam_appid != 0 ? s.window_at : s.started // Steam can take a while to get to the game
+		if now - since < FOCUS_WINDOW_SEC && !session_owns_window(s, fg) && s.focus_tries < 20 {
 			s.focus_tries += 1
 			platforms.force_foreground(hwnd)
 		} else if app.in_shell && s.kind == .Game && (fg == nil || fg == platforms.native_hwnd()) && now >= s.refocus_at {
@@ -2322,7 +2335,7 @@ pause_menu :: proc(s: ^Session) -> bool {
 		} else {
 			if !platforms.proc_alive(s.handle) {
 				session_refresh_pids(s)
-				if s.pid_count == 0 do done, end_session = true, true
+				if s.pid_count == 0 && !steam_session_on(s, now) do done, end_session = true, true
 			}
 			nav_list(&app.pause_sel, len(pause.rows))
 			// Y toggles the virtual cursor

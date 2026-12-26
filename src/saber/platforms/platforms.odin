@@ -26,6 +26,7 @@ import "core:strings"
 //   exe_full_path() -> string
 //   open_url(url: string)
 //   open_steam_big_picture()
+//   steam_running_app() -> u32   (app id of the game Steam runs right now, 0 = none)
 //   sleep_ms(ms: u32)
 //   timer_resolution_restore()
 //   net_sockets_init()

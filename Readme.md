@@ -8,7 +8,7 @@ Saber is a free minimal Game Launcher & Frontend with support for running games 
 * Includes customized retroarch built-in for seemless retro game emulation.
 * Emulation settings menu (Settings → Emulation, Game Settings in a game's menu, or Emulation Settings in the in-game overlay): core options in the core's own categories, aspect ratio / integer scaling / smoothing / scanlines / speed, game volume and audio latency, button mapping with a live controller picture and a Map All Buttons wizard, a choice of core per console, and per-game settings (Y switches All Games / This Game).
 * Mild support for playing retro games directly of their disc.
-* SaberFlasher provides an easy method to create a Saber Configuraton for any game, with a hook to downloaded GOG games, create custom game versions with mods, and direct flashing onto external devices.
+* SaberBurner lists the games on your PC (Steam, GOG, ROM folders, Saber's own library), installs more from your Steam & GOG libraries, and burns them onto external devices ready for Saber, with your own mods and artwork. It also installs ports, ROM hacks and PC mods from ModHack's catalog as games of their own. It shows which games support controllers and what's on each drive you plug in. DRM-free Steam games burn like any PC game; the rest become STEAM games, which Steam starts.
 * A lua plugin system for add custom launcher features yourself
 
 ### Screenshots

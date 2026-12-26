@@ -8,7 +8,7 @@ import rl "vendor:raylib"
 
 // ---------------------------------------------------------------------------
 // GAMES tab platform filter: a rail of platform icons left of the grid, "All" on top, then each
-// platform the library has (PC first, then Retro_Platform order). Narrow it shows icons and short
+// platform the library has (PC first, then Steam, then Retro_Platform order). Narrow it shows icons and short
 // tags; hovered, or focused with Left from the grid's first column, it widens with names and counts,
 // pushing the grid right (the info panel gives up the room). Moving through it filters at once.
 //
@@ -25,6 +25,7 @@ LIB_RAIL_ROW :: 62
 lib_rail: struct {
 	filtered: bool,           // false = All
 	platform: Retro_Platform, // the filter when filtered (.None = PC)
+	steam:    bool,           // the filter is Steam's games (platform .None)
 	focus:    bool,           // the pad / keys are in the rail
 	sel:      int,            // focused row (0 = All)
 	open_t:   f32,            // 0 narrow .. 1 wide
@@ -34,34 +35,49 @@ lib_rail: struct {
 Lib_Rail_Row :: struct {
 	all:      bool,
 	platform: Retro_Platform,
+	steam:    bool,
 	count:    int,
 }
 
 // Saber's PC games: a monitor, in the PC card green (CARD_KIND_COL.Pc).
 PC_STYLE := Bios_Style{.Monitor, {72, 204, 110, 255}, "PC"}
 
-// A game platform's icon, colour and short tag (.None = PC).
-platform_style :: proc(p: Retro_Platform) -> Bios_Style {
+// Games Steam starts: their own category, never PC. The banner is navy; icons and highlights use a
+// lighter blue, which shows on the dark glass.
+STEAM_STYLE := Bios_Style{.Monitor, {92, 134, 224, 255}, "STEAM"}
+STEAM_NAVY :: rl.Color{24, 44, 92, 255}
+
+// A game platform's icon, colour and short tag (.None = PC, or Steam).
+platform_style :: proc(p: Retro_Platform, steam := false) -> Bios_Style {
+	if steam do return STEAM_STYLE
 	return p == .None ? PC_STYLE : BIOS_STYLE[p]
 }
 
-platform_name :: proc(p: Retro_Platform) -> string {
+platform_name :: proc(p: Retro_Platform, steam := false) -> string {
+	if steam do return "Steam"
 	return p == .None ? "PC" : RETRO_PLATFORM_NAME[p]
 }
 
 lib_rail_rows :: proc() -> []Lib_Rail_Row {
 	counts: [Retro_Platform]int
-	for &g in app.library_games do counts[g.platform] += 1
+	steam := 0
+	for &g in app.library_games {
+		if game_is_steam(&g) do steam += 1
+		else do counts[g.platform] += 1
+	}
 	rows := make([dynamic]Lib_Rail_Row, 0, len(Retro_Platform) + 1, context.temp_allocator)
 	append(&rows, Lib_Rail_Row{all = true, count = len(app.library_games)})
-	for p in Retro_Platform do if counts[p] > 0 do append(&rows, Lib_Rail_Row{platform = p, count = counts[p]})
+	for p in Retro_Platform {
+		if counts[p] > 0 do append(&rows, Lib_Rail_Row{platform = p, count = counts[p]})
+		if p == .None && steam > 0 do append(&rows, Lib_Rail_Row{steam = true, count = steam})
+	}
 	return rows[:]
 }
 
 // The row of the active filter.
 lib_rail_current :: proc(rows: []Lib_Rail_Row) -> int {
 	if !lib_rail.filtered do return 0
-	for r, i in rows do if !r.all && r.platform == lib_rail.platform do return i
+	for r, i in rows do if !r.all && r.platform == lib_rail.platform && r.steam == lib_rail.steam do return i
 	return 0
 }
 
@@ -69,7 +85,7 @@ lib_rail_current :: proc(rows: []Lib_Rail_Row) -> int {
 // (deleted, rescanned) falls back to All.
 lib_view :: proc() -> []int {
 	view := make([dynamic]int, 0, len(app.library_games), context.temp_allocator)
-	for &g, i in app.library_games do if !lib_rail.filtered || g.platform == lib_rail.platform do append(&view, i)
+	for &g, i in app.library_games do if !lib_rail.filtered || (g.platform == lib_rail.platform && game_is_steam(&g) == lib_rail.steam) do append(&view, i)
 	if lib_rail.filtered && len(view) == 0 && len(app.library_games) > 0 {
 		lib_rail.filtered = false
 		return lib_view()
@@ -85,7 +101,7 @@ lib_view_pos :: proc(view: []int) -> int {
 }
 
 lib_rail_set :: proc(r: Lib_Rail_Row) {
-	lib_rail.filtered, lib_rail.platform = !r.all, r.platform
+	lib_rail.filtered, lib_rail.platform, lib_rail.steam = !r.all, r.platform, r.steam
 	lib_view_pos(lib_view()) // keeps the selection when it's still shown
 }
 
@@ -157,7 +173,7 @@ draw_lib_rail :: proc(r: rl.Rectangle) {
 	for row, i in rows {
 		rr := rl.Rectangle{inner.x + 8, inner.y + f32(i) * LIB_RAIL_ROW - lib_rail.scroll, box.width - 16, LIB_RAIL_ROW - 4}
 		if rr.y + rr.height < inner.y || rr.y > inner.y + inner.height do continue
-		st := row.all ? Bios_Style{color = COL_ACCENT, tag = "ALL"} : platform_style(row.platform)
+		st := row.all ? Bios_Style{color = COL_ACCENT, tag = "ALL"} : platform_style(row.platform, row.steam)
 		active := i == cur
 
 		if mouse_over(rr) && mouse_over(inner) {
@@ -173,7 +189,7 @@ draw_lib_rail :: proc(r: rl.Rectangle) {
 			rl.DrawRectangleRounded({rr.x, rr.y + 12, 3, rr.height - 24}, 1, 4, st.color)
 		}
 
-		tw := row.all ? 34 : min(platform_tile_w(row.platform, 34), LIB_RAIL_W - 20)
+		tw := row.all ? 34 : min(platform_tile_w(row.platform, 34, row.steam), LIB_RAIL_W - 20)
 		tile := rl.Rectangle{rr.x + (LIB_RAIL_W - 16 - tw) * 0.5, rr.y + 4, tw, 34}
 		if row.all {
 			rl.DrawRectangleRounded(tile, 0.32, 8, with_alpha(st.color, 46))
@@ -185,7 +201,7 @@ draw_lib_rail :: proc(r: rl.Rectangle) {
 				rl.DrawRectangleRounded({sx, sy, q, q}, 0.3, 4, st.color)
 			}
 		} else {
-			draw_platform_tile(row.platform, tile)
+			draw_platform_tile(row.platform, tile, row.steam)
 		}
 		draw_t_fit(st.tag, rr.x + (LIB_RAIL_W - 16) * 0.5 - min(measure_t(st.tag, 10), LIB_RAIL_W - 20) * 0.5, tile.y + tile.height + 3, LIB_RAIL_W - 20, 10, active ? COL_TEXT : COL_MUTED, false)
 
@@ -193,7 +209,7 @@ draw_lib_rail :: proc(r: rl.Rectangle) {
 			nx := rr.x + LIB_RAIL_W - 8
 			count := fmt.tprintf("%d", row.count)
 			cw := measure_t(count, 14)
-			name := row.all ? "All games" : platform_name(row.platform)
+			name := row.all ? "All games" : platform_name(row.platform, row.steam)
 			draw_t_fit(name, nx, rr.y + rr.height * 0.5 - 10, rr.x + rr.width - nx - cw - 18, 17, fade_color(active ? COL_TEXT : COL_MUTED, name_a), false)
 			draw_t(count, rr.x + rr.width - cw - 10, rr.y + rr.height * 0.5 - 8, 14, fade_color(COL_MUTED, name_a))
 		}
@@ -227,9 +243,10 @@ PLATFORM_BANNER_KEYS := [Platform_Banner]string {
 
 // `img` is the picture as drawn (contain-fitted covers keep their own shape); `radius` rounds the
 // band's outer corners to match art drawn with round corners.
-draw_platform_ribbon :: proc(p: Retro_Platform, img: rl.Rectangle, alpha: f32, where_: Platform_Banner, radius: f32 = 0) {
+draw_platform_ribbon :: proc(p: Retro_Platform, img: rl.Rectangle, alpha: f32, where_: Platform_Banner, radius: f32 = 0, steam := false) {
 	if where_ == .Off do return
-	st := platform_style(p)
+	st := platform_style(p, steam)
+	if steam do st.color = STEAM_NAVY
 	h := clamp(img.height * 0.11, 16, 40)
 	if h > img.height * 0.3 do return
 	top := where_ == .Top
@@ -248,7 +265,7 @@ draw_platform_ribbon :: proc(p: Retro_Platform, img: rl.Rectangle, alpha: f32, w
 	lum := (int(st.color.r) * 3 + int(st.color.g) * 6 + int(st.color.b)) / 10
 	ink := fade_color(lum > 150 ? rl.Color{16, 18, 24, 255} : rl.WHITE, alpha)
 	room := band.width - h * 0.6
-	if tex, ok := platform_banner_logo(p); ok {
+	if tex, ok := platform_banner_logo(p); ok && !steam {
 		lh := h * 0.7
 		draw_texture_contain(tex, {band.x + (band.width - room) * 0.5, band.y + (h - lh) * 0.5, room, lh}, ink)
 	} else {
@@ -330,17 +347,17 @@ platform_icons_forget :: proc(L: ^lua_State) {
 
 // A platform tile's width for height h: a plugin picture's own shape (square up to 1.6 wide),
 // Saber's drawings square.
-platform_tile_w :: proc(p: Retro_Platform, h: f32) -> f32 {
+platform_tile_w :: proc(p: Retro_Platform, h: f32, steam := false) -> f32 {
 	tex, _, ok := platform_icon(p)
-	if !ok || tex.height <= 0 do return h
+	if steam || !ok || tex.height <= 0 do return h
 	return f32(int(h * clamp(f32(tex.width) / f32(tex.height), 1, 1.6)))
 }
 
 // A rounded tile in the platform's colour: the plugin picture when there is one, else Saber's drawing.
-draw_platform_tile :: proc(p: Retro_Platform, r: rl.Rectangle) {
-	st := platform_style(p)
+draw_platform_tile :: proc(p: Retro_Platform, r: rl.Rectangle, steam := false) {
+	st := platform_style(p, steam)
 	tex, tint, ok := platform_icon(p)
-	if !ok {
+	if !ok || steam {
 		draw_bios_tile(st, r)
 		return
 	}

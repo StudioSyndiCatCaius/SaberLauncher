@@ -1434,11 +1434,11 @@ lua_dialog_menu :: proc "c" (L: ^lua_State) -> c.int {
 // ======== lua ========
 
 // Minimal Lua 5.4 bindings against the static lib built by lua/build_lua.bat
-// (shared with the Flasher; vendor:lua only ships a DLL on Windows, which would break the single-exe build).
+// (shared with the Burner; vendor:lua only ships a DLL on Windows, which would break the single-exe build).
 // Elsewhere the system's Lua 5.4 is linked (foreign imports can't be supplied from another file).
 
 when ODIN_OS == .Windows {
-	foreign import liblua "../Flasher/lua/lua54_static.lib"
+	foreign import liblua "../Burner/lua/lua54_static.lib"
 } else {
 	foreign import liblua "system:lua5.4"
 }

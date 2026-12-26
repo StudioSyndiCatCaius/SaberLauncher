@@ -800,7 +800,7 @@ play_game :: proc(g: ^Game) {
 	consoles.n3ds_unload() // its jingle must not play over the game
 	if ok, err := game_launch(g); !ok {
 		// an external emulator's failure is often its own message the player never saw: an alert
-		if platform_external(g.platform) do alert(fmt.tprintf("%s didn't start", g.title), err)
+		if platform_external(g.platform) || game_is_steam(g) do alert(fmt.tprintf("%s didn't start", g.title), err)
 		else do set_status("%s", err)
 	} else {
 		set_status("Played %s  ·  %s total", g.title, format_playtime(g.playtime_seconds))
