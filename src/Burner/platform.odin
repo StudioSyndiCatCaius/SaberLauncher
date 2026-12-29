@@ -112,7 +112,7 @@ pick_files :: proc(filter: string, multi := true, start_dir := "") -> []string {
 		lStructSize = size_of(win.OPENFILENAMEW),
 		hwndOwner   = win.HWND(rl.GetWindowHandle()),
 		lpstrFilter = wp(filter_w(filter)),
-		lpstrFile   = cstring16(raw_data(buf)),
+		lpstrFile   = raw_data(buf),
 		nMaxFile    = u32(len(buf)),
 		Flags       = OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER | (multi ? OFN_ALLOWMULTISELECT : 0),
 	}

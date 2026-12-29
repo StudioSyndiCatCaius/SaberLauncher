@@ -2,6 +2,7 @@
 setlocal
 cd /d "%~dp0"
 if not exist APP mkdir APP
+if not exist src\Burner\lua\lua54_static.lib call src\Burner\lua\build_lua.bat || exit /b 1
 powershell -NoProfile -ExecutionPolicy Bypass -Command "iex ((Get-Content -Raw -LiteralPath '%~f0') -replace '(?s)^.*?#PS1\r?\n','')"
 exit /b %ERRORLEVEL%
 
