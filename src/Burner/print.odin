@@ -144,11 +144,11 @@ render_sticker :: proc(m: ^My_Game, c: ^Burn_Config, dpi: f32 = STICKER_DPI) -> 
 			if fill {
 				s := max(box.width / aw, box.height / ah)
 				sw, sh := box.width / s, box.height / s
-				rl.ImageDraw(&img, art, {(aw - sw) / 2, (ah - sh) / 2, sw, sh}, box, rl.WHITE)
+				rl.ImageDrawImagePro(&img, art, {(aw - sw) / 2, (ah - sh) / 2, sw, sh}, box, {}, 0, rl.WHITE)
 			} else {
 				s := min(box.width / aw, box.height / ah)
 				dw, dh := aw * s, ah * s
-				rl.ImageDraw(&img, art, {0, 0, aw, ah}, {box.x + (box.width - dw) / 2, box.y + (box.height - dh) / 2, dw, dh}, rl.WHITE)
+				rl.ImageDrawImagePro(&img, art, {0, 0, aw, ah}, {box.x + (box.width - dw) / 2, box.y + (box.height - dh) / 2, dw, dh}, {}, 0, rl.WHITE)
 			}
 			drew = true
 		}
