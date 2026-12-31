@@ -5,7 +5,8 @@ import "core:compress/zlib"
 import "core:os"
 import "core:strings"
 
-// PS Vita dumps, played by an external emulator (Vita3K, which installs them into its own ux0 first):
+// PS Vita dumps, played by the Vita3K core (in place), else by the Vita3K app (which installs them into
+// its own ux0 first):
 //   .vpk / .zip  a dump zipped as is ("app/PCSE00491/..." or the game folder's contents at the top)
 //   a folder     the same files unzipped: <dir>/sce_sys/param.sfo, or <dir>/app/<TITLE_ID>/sce_sys/...
 // NoNpDrm dumps carry their license as sce_sys/package/work.bin (Vita3K decrypts with it).
@@ -40,6 +41,7 @@ vita_dir_info :: proc(dir: string) -> (info: Vita_Info, content: string, ok: boo
 		sfo, err := os.read_entire_file(tjoin({d, VITA_SFO}), context.temp_allocator)
 		if err != nil || len(sfo) > 256 * 1024 do return
 		info = vita_info_from_sfo(sfo) or_return
+		if ps4_is_program(tjoin({d, PS4_EXE})) do return {}, false // the same files, another console: an update kept beside its game
 		if icon, ierr := os.read_entire_file(tjoin({d, VITA_ICON}), context.temp_allocator); ierr == nil do info.icon = icon
 		info.vitamin = os.exists(tjoin({d, VITA_VITAMIN}))
 		return info, true

@@ -152,6 +152,8 @@ main :: proc() {
 		poll_drive_changes() // detection; scans wait for the Menu scene
 		drive_scan_update()
 		install_update()
+		vault_update()
+		vault_art_update()
 		downloads_update()
 		batches_update()
 		bios_job_poll()
@@ -173,6 +175,7 @@ main :: proc() {
 	}
 
 	install_shutdown()
+	vault_shutdown()
 	downloads_shutdown()
 	batches_shutdown()
 	bios_job_cancel()
@@ -414,6 +417,7 @@ rescan_all :: proc(drives_async := false) {
 
 // PC games (games/) and installed discs / ROMs (games_roms/), keeping the selection on the same game.
 rescan_library :: proc() {
+	emu_scan_cores() // whether Xbox games are the core's or the xemu app's (platform_external)
 	keep := ""
 	if sel := app.selected_lib; sel >= 0 && sel < len(app.library_games) do keep = fmt.tprint(app.library_games[sel].root)
 	for &g in app.library_games do game_unload_art(&g)
@@ -486,7 +490,7 @@ handle_app_input :: proc() {
 		eat_input()
 		return
 	}
-	if plugin_view_play_pending() {
+	if plugin_view_play_pending() || vault_play_pending() {
 		eat_input()
 		return
 	}
@@ -499,6 +503,7 @@ handle_app_input :: proc() {
 	case plugin_dialog_open(): modal = handle_plugin_dialog_input
 	case pview.open:           modal = plugin_view_input
 	case power_blocking():     modal, mouse = handle_power_input, false
+	case channel_running() && device_menu.open: modal = device_menu_input // Vault_Device
 	case channel_running():    modal, mouse = channel_input, false
 	case app.swipe_t < 1:      return
 	case chan.preview:         modal = channel_preview_input
@@ -804,8 +809,9 @@ play_game :: proc(g: ^Game) {
 	}
 	consoles.n3ds_unload() // its jingle must not play over the game
 	if ok, err := game_launch(g); !ok {
-		// an external emulator's failure is often its own message the player never saw: an alert
-		if platform_external(g.platform) || game_is_steam(g) do alert(fmt.tprintf("%s didn't start", g.title), err)
+		// an external emulator's failure is often its own message the player never saw: an alert (the
+		// Vita3K, RPCS3, Xenia, Eden and shadPS4 cores give their reasons the same way, too long for the status line)
+		if platform_external(g.platform) || game_is_steam(g) || g.platform == .VITA || g.platform == .PS3 || g.platform == .X360 || g.platform == .SWITCH || g.platform == .PS4 do alert(fmt.tprintf("%s didn't start", g.title), err)
 		else do set_status("%s", err)
 	} else {
 		set_status("Played %s  ·  %s total", g.title, format_playtime(g.playtime_seconds))
@@ -927,7 +933,7 @@ draw_menu_scene :: proc(w, h: f32) {
 // Something glassy is drawn over the channel: its frame is captured as their backdrop.
 channel_overlay_visible :: proc() -> bool {
 	return modal_visible(chan.menu_open, chan.menu_t) || modal_visible(pview.open, pview.t) || plugin_dialog_open() ||
-		modal_visible(install.running, install.card_t) || modal_visible(download_running() != nil, dl_card.t) || batch_card_visible() ||
+		modal_visible(device_menu.open, device_menu.t) || modal_visible(install.running, install.card_t) || modal_visible(download_running() != nil, dl_card.t) || batch_card_visible() ||
 		drive_scan.card_t >= 0.02 || drive_notice.at > 0 && rl.GetTime() - drive_notice.at < DRIVE_NOTICE_SEC
 }
 
@@ -949,6 +955,8 @@ draw_channel_scene :: proc(w, h: f32) {
 	draw_install_card(w, h)
 	draw_download_card(w, h)
 	draw_batch_card(w, h)
+	draw_device_menu(w, h)
+	if device_menu.open do draw_hints(w, h, DEVICE_HINTS)
 	draw_plugin_view(w, h)
 	draw_plugin_dialog(w, h)
 	draw_channel_menu(w, h)

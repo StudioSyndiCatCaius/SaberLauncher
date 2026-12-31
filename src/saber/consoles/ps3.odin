@@ -2,11 +2,12 @@ package consoles
 
 import "core:fmt"
 import "core:os"
+import "core:path/filepath"
 import "core:strings"
 import "core:time"
 
-// PS3 decrypted disc images (.iso). Saber's disc.odin ps3_prepare extracts them once for RPCS3,
-// which only boots extracted games (a folder holding PS3_GAME/USRDIR/EBOOT.BIN).
+// PS3 decrypted disc images (.iso) and games kept as folders. The RPCS3 core plays both in place; for an
+// older core that refuses .iso, Saber's disc.odin ps3_prepare extracts the image once.
 
 // A decrypted PS3 disc image: PS3_DISC.SFB in the ISO9660 root, title + serial from
 // PS3_GAME/PARAM.SFO (TITLE, TITLE_ID "BLUS31426" -> "BLUS-31426"; temp). ok = false: not one.
@@ -16,9 +17,39 @@ ps3_iso_info :: proc(path: string) -> (title, serial: string, ok: bool) {
 	defer os.close(f)
 	if _, found := iso_file_find(f, "PS3_DISC.SFB", 64 * 1024, context.temp_allocator); !found do return
 	sfo, _ := iso_file_find(f, "PS3_GAME/PARAM.SFO", 256 * 1024, context.temp_allocator)
-	serial = sfo_string(sfo, "TITLE_ID")
-	if len(serial) == 9 do serial = fmt.tprintf("%s-%s", serial[:4], serial[4:])
-	return sfo_string(sfo, "TITLE"), serial, true
+	return ps3_title(sfo), ps3_serial(sfo_string(sfo, "TITLE_ID")), true
+}
+
+// "BLUS31426" -> "BLUS-31426" (temp)
+@(private = "file")
+ps3_serial :: proc(id: string) -> string {
+	return len(id) == 9 ? fmt.tprintf("%s-%s", id[:4], id[4:]) : id
+}
+
+// A PS3 game kept as a folder, boot = its EBOOT.BIN (all temp):
+//   <dir>/PS3_GAME/...                    a disc's files
+//   <dir>/PARAM.SFO, <dir>/USRDIR/...     an installed (PSN) game, as in dev_hdd0/game/<TITLE_ID>
+// Game data and updates (CATEGORY "GD") look like the second kind and aren't games.
+ps3_dir_info :: proc(dir: string) -> (title, serial, boot: string, ok: bool) {
+	for sub in ([]string{"PS3_GAME", ""}) {
+		if sub == "" && strings.equal_fold(filepath.base(dir), "PS3_GAME") do continue // the disc folder around it is the game
+		content := sub == "" ? dir : tjoin({dir, sub})
+		boot = tjoin({content, "USRDIR", "EBOOT.BIN"})
+		if !os.is_file(boot) do continue
+		sfo, err := os.read_entire_file(tjoin({content, "PARAM.SFO"}), context.temp_allocator)
+		if err != nil || len(sfo) > 256 * 1024 do continue
+		id := sfo_string(sfo, "TITLE_ID")
+		if id == "" || sfo_string(sfo, "CATEGORY") == "GD" do continue
+		return ps3_title(sfo), ps3_serial(id), boot, true
+	}
+	return "", "", "", false
+}
+
+// PARAM.SFO's TITLE on one line (temp).
+@(private = "file")
+ps3_title :: proc(sfo: []byte) -> string {
+	title, _ := strings.replace_all(sfo_string(sfo, "TITLE"), "\n", " ", context.temp_allocator)
+	return strings.trim_space(title)
 }
 
 PS3_COPY_CHUNK :: 4 * 1024 * 1024

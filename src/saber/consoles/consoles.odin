@@ -36,9 +36,11 @@ Platform :: enum {
 	WII,
 	PS3, // decrypted disc images (.iso), played by RPCS3
 	N3DS, // decrypted ROMs (.3ds/.cci/.cxi/.cia), n3ds.odin
-	SWITCH, // .nsp/.nsz/.xci/.xcz/.nro (switch.odin): no libretro core, played by an external emulator (EXT_EMU_DEFAULT, Eden)
-	XBOX,   // original Xbox XISO images (.iso/.xiso, xbox_iso_info): external emulator (xemu)
-	VITA,   // PS Vita dumps (.vpk/.zip or a folder, vita.odin): external emulator (Vita3K)
+	SWITCH, // .nsp/.nsz/.xci/.xcz/.nro (switch.odin): the Eden core, else the Eden app
+	XBOX,   // original Xbox images (.iso/.xiso, xbox_image): the xemu core, else the xemu app
+	X360,   // Xbox 360 disc images, packages and extracted folders (xbox360.odin): the Xenia core, else the Xenia app
+	VITA,   // PS Vita dumps (.vpk/.zip or a folder, vita.odin): the Vita3K core, else the Vita3K app
+	PS4,    // PS4 games (a folder or a fake-signed .pkg, ps4.odin): the shadPS4 core
 }
 
 // Shared helpers (platforms.odin), under the names Saber uses for them.
@@ -182,6 +184,7 @@ rom_platform :: proc(ext: string) -> (Platform, bool) {
 	case ".pce":                 return .PCE, true
 	case ".a26":                 return .A2600, true
 	case ".nsp", ".nsz", ".xci", ".xcz", ".nro": return .SWITCH, true
+	case ".zar":                 return .X360, true
 	}
 	return .None, false
 }

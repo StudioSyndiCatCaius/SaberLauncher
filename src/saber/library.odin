@@ -28,6 +28,8 @@ Game :: struct {
 	launch_args:      string,
 	steam_appid:      string,         // != "": Steam has to start this game (steam.odin); platform stays .None
 	steam_library:    string,         // the drive's own Steam library folder holding it (steam_library=), may be ""
+	gog_id, gog_name: string,         // GOG's product ID and title, from the game's goggame-<id>.info (vault.odin)
+	loose_pc:         bool,           // a plain PC game folder without _Saber (vault.odin): its copy gets a saber.ini
 	hide_console:     bool,           // saber.ini console=hide: a console program's window isn't shown
 	work_dir:         string,         // saber.ini workdir=: where the exe starts (relative = the game folder); "" = the game folder
 	records_path:     string,
@@ -52,7 +54,7 @@ Game :: struct {
 	rom_name:         string,         // its file name without extension, e.g. "Super Mario World (USA)"
 	rom_crc:          string,         // CRC32 of the ROM as hex ("" when too big to hash on scan)
 	gdrom:            bool,           // a pressed Dreamcast GD-ROM: listed, but unplayable from a PC drive
-	bios_dir:         string,         // != "": the "Install BIOS" card of a drive's bios folder (bios.odin)
+	bios_dir:         string,         // != "": the BIOS / core install card of a drive's _Saber_ folder (install.odin)
 	suspended:        bool,           // cached game_suspended
 	suspend_checked:  f64,
 	mods_on, mods_total: int, // cached mods_count (game_mods), for the info panel
@@ -133,6 +135,14 @@ game_from_folder :: proc(root: string, drive_label: string, from_drive: bool) ->
 }
 
 game_load_art :: proc(g: ^Game) {
+	if scan_no_art { // only which cover there is
+		g.custom_box = os.is_file(g.box_file)
+		if !g.custom_box {
+			delete(g.box_file)
+			g.box_file = ""
+		}
+		return
+	}
 	if scan_deferred {
 		g.box_img, _ = load_image_smooth(g.box_file)
 		g.logo_img, _ = load_image_smooth(g.logo_file)
@@ -189,6 +199,7 @@ resolve_launch_exe :: proc(g: ^Game) -> (path: string, ok: bool) {
 }
 
 game_launch :: proc(g: ^Game) -> (ok: bool, err: string) {
+	emu_scan_cores() // a core added or removed since: Xbox goes to its app without one
 	if platform_external(g.platform) do return ext_emu_play(g)
 	if game_is_steam(g) do return steam_play(g)
 	// a PC game with a launcher mod on starts the mod's program instead (mods.odin, mods_pc)
@@ -304,7 +315,7 @@ game_played :: proc(g: ^Game, seconds: int) {
 
 // ======== external emulators ========
 
-// Platforms with no libretro core (platform_external) are played by a separate emulator app,
+// Platforms with no libretro core, or none installed (platform_external), are played by a separate emulator app,
 // run like a PC game (run_session: Saber hides, Home opens the pause overlay, playtime counts).
 // The emulator is an ordinary app in APP\apps: the default exe is found in APP\apps\<dir>\ (e.g.
 // APP\apps\Eden\eden.exe), or as the exe of any installed app (APPS .toml / store install).
@@ -322,7 +333,8 @@ Ext_Emu :: struct {
 EXT_EMU_DEFAULT := #partial [Retro_Platform]Ext_Emu {
 	.SWITCH = {"Eden", "eden.exe", "Eden", `-f -g "{rom}"`}, // -f fullscreen, -g game
 	.XBOX   = {"xemu", "xemu.exe", "Xemu", `-full-screen -dvd_path "{rom}"`}, // boots the dashboard if it can't read the disc
-	// installs the dump (every start) and boots it in a bare window; Vita3K's app.lua boots an
+	.X360   = {"Xenia", "xenia_canary.exe", "Xenia", `--fullscreen=true "{rom}"`}, // the Xenia app is the Canary build
+	// without the core: installs the dump (every start) and boots it in a bare window; Vita3K's app.lua boots an
 	// installed game by title ID instead (-r)
 	.VITA   = {"Vita3K", "Vita3K.exe", "Vita3K", `--frontend sdl -F "{rom}"`},
 }
@@ -361,11 +373,15 @@ ext_emu_play :: proc(g: ^Game) -> (ok: bool, err: string) {
 		return false, fmt.tprintf("%s is a full disc image: xemu needs an XISO (convert it with extract-xiso)", filepath.base(rom))
 	}
 	if g.platform == .VITA && vita_is_vitamin(rom) {
-		return false, fmt.tprintf("%s is a Vitamin dump: Vita3K needs a NoNpDrm dump (with sce_sys/package/work.bin)", filepath.base(rom))
+		return false, vita_vitamin_refused(rom)
 	}
+	if g.platform == .X360 && os.is_dir(rom) do rom = tjoin({rom, consoles.X360_EXE})
 	exe, args, found := ext_emu_resolve(g.platform)
 	if !found {
 		plat := RETRO_PLATFORM_DIR[g.platform]
+		if cores := RETRO_CORES[g.platform]; len(cores) > 0 && def.exe != "" {
+			return false, fmt.tprintf("%s needs a core or %s: put %s in APP\\libretro\\cores, or %s in APP\\apps\\%s", RETRO_PLATFORM_NAME[g.platform], emu_name, platforms.core_file_name(cores[0]), def.exe, def.dir)
+		}
 		if def.exe != "" do return false, fmt.tprintf("%s needs %s: put %s in APP\\apps\\%s, or set %s.exe= in APP\\emulators.ini", RETRO_PLATFORM_NAME[g.platform], emu_name, def.exe, def.dir, plat)
 		return false, fmt.tprintf("No emulator for %s: set %s.exe= in APP\\emulators.ini", RETRO_PLATFORM_NAME[g.platform], plat)
 	}
@@ -543,7 +559,7 @@ scan_children :: proc(out: ^[dynamic]Game, parent, label: string, from_drive: bo
 	fis, _ := list_dir(parent)
 	for fi in fis {
 		base := fi.name if fi.name != "" else filepath.base(fi.fullpath)
-		if fi.type != .Directory || base == "." || base == ".." || base == "_Saber" || strings.has_suffix(base, INSTALL_PART) do continue
+		if fi.type != .Directory || base == "." || base == ".." || base == "_Saber" || eq_fold(base, DEVICE_DIR) || strings.has_suffix(base, INSTALL_PART) do continue
 		if g, ok := game_from_folder(fi.fullpath, label, from_drive); ok do append(out, g)
 	}
 }
@@ -559,6 +575,10 @@ scan_children :: proc(out: ^[dynamic]Game, parent, label: string, from_drive: bo
 ROM_MAX_PER_DRIVE :: 1000
 ROM_MAX_HASH_SIZE :: 32 * 1024 * 1024 // bigger ROMs (N64, DS) are identified by file name only
 
+// Scans run on the main thread and on workers (drives, the vault) at the same time: rom_crc_cache,
+// vita_zip_cache and ecm_serial_cache are read and written under this. What they hold is never freed.
+scan_cache_lock: sync.Mutex
+
 // "path|size|mtime" -> CRC32 hex, so rescans (every drive change) never re-read a ROM
 rom_crc_cache: map[string]string
 
@@ -567,21 +587,31 @@ scan_roms :: proc(out: ^[dynamic]Game, root, label: string) {
 	scan_rom_dir(out, root, label, &found)
 	fis, _ := list_dir(root)
 	for fi in fis {
-		if fi.type != .Directory || fi.name == "_Saber" || strings.has_prefix(fi.name, "$") do continue
+		if fi.type != .Directory || fi.name == "_Saber" || eq_fold(fi.name, DEVICE_DIR) || strings.has_prefix(fi.name, "$") do continue
 		if fi.name == "System Volume Information" do continue
 		if os.exists(tjoin({fi.fullpath, "_Saber"})) do continue // a _Saber game's own files
 		scan_rom_dir(out, fi.fullpath, label, &found)
 	}
 }
 
-scan_rom_dir :: proc(out: ^[dynamic]Game, dir, label: string, found: ^int) {
+scan_rom_dir :: proc(out: ^[dynamic]Game, dir, label: string, found: ^int, limit := ROM_MAX_PER_DRIVE) {
 	fis, _ := list_dir(dir)
 	for fi in fis {
-		if found^ >= ROM_MAX_PER_DRIVE do return
+		if found^ >= limit do return
 		if fi.type == .Directory {
-			// a PS Vita game kept unzipped (consoles.vita_dir_info)
-			if fi.name == "_Saber" || strings.has_prefix(fi.name, "$") || strings.has_suffix(fi.name, INSTALL_PART) do continue
-			if g, ok := vita_folder_game(fi, label); ok {
+			// a PS4, PS Vita, Xbox 360 or PS3 game kept as a folder (consoles.ps4_dir_info, vita_dir_info, x360_xex_id,
+			// ps3_dir_info); PS4 first: its folders have the param.sfo a Vita game is known by
+			if fi.name == "_Saber" || eq_fold(fi.name, DEVICE_DIR) || strings.has_prefix(fi.name, "$") || strings.has_suffix(fi.name, INSTALL_PART) do continue
+			if g, ok := ps4_folder_game(fi, label); ok {
+				append(out, g)
+				found^ += 1
+			} else if g, ok = vita_folder_game(fi, label); ok {
+				append(out, g)
+				found^ += 1
+			} else if g, ok = x360_folder_game(fi, label); ok {
+				append(out, g)
+				found^ += 1
+			} else if g, ok = ps3_folder_game(fi, label); ok {
 				append(out, g)
 				found^ += 1
 			}
@@ -591,6 +621,13 @@ scan_rom_dir :: proc(out: ^[dynamic]Game, dir, label: string, found: ^int) {
 		ext := ext_lower(fi.name)
 		if ext == ".vpk" || ext == ".zip" {
 			if g, ok := vita_zip_game(fi, label); ok {
+				append(out, g)
+				found^ += 1
+			}
+			continue
+		}
+		if ext == ".pkg" {
+			if g, ok := ps4_pkg_game(fi, label); ok {
 				append(out, g)
 				found^ += 1
 			}
@@ -612,6 +649,13 @@ scan_rom_dir :: proc(out: ^[dynamic]Game, dir, label: string, found: ^int) {
 		}
 		if ext == ".ecm" {
 			if g, ok := ecm_game(fi, label); ok {
+				append(out, g)
+				found^ += 1
+			}
+			continue
+		}
+		if ext == "" {
+			if g, ok := x360_package_game(fi, label); ok {
 				append(out, g)
 				found^ += 1
 			}
@@ -661,7 +705,7 @@ scan_rom_dir :: proc(out: ^[dynamic]Game, dir, label: string, found: ^int) {
 			if info.kind != .Game do continue // an update / DLC: listed in its game's Mods menu (switch_addons)
 			serial = info.title_id
 		}
-		append(out, rom_game(fi, label, platform, serial, hash = !platform_external(platform))) // multi-GB images: name only
+		append(out, rom_game(fi, label, platform, serial, hash = !platform_has_app(platform))) // multi-GB images: name only
 		found^ += 1
 	}
 }
@@ -670,7 +714,31 @@ scan_rom_dir :: proc(out: ^[dynamic]Game, dir, label: string, found: ^int) {
 ps3_iso_game :: proc(fi: os.File_Info, label: string) -> (Game, bool) {
 	title, serial, ok := consoles.ps3_iso_info(fi.fullpath)
 	if !ok do return {}, false
-	g := rom_game(fi, label, .PS3, serial)
+	return ps3_game(fi, label, title, serial), true
+}
+
+// A PS3 game kept as a folder: rom_path is the folder, retro_play boots the EBOOT.BIN in it.
+ps3_folder_game :: proc(fi: os.File_Info, label: string) -> (Game, bool) {
+	title, serial, _, ok := consoles.ps3_dir_info(fi.fullpath)
+	if !ok do return {}, false
+	return ps3_game(fi, label, title, serial), true
+}
+
+ps3_game :: proc(fi: os.File_Info, label, title, serial: string) -> Game {
+	g := rom_game(fi, label, .PS3, serial, hash = false)
+	if title != "" {
+		delete(g.title)
+		g.title = strings.clone(title)
+	}
+	return g
+}
+
+// An Xbox or Xbox 360 image (.iso / .xiso, consoles.xbox_image), played by the xemu
+// or Xenia core, or their app without it (platform_external).
+xbox_iso_game :: proc(fi: os.File_Info, label: string) -> (Game, bool) {
+	platform, title, serial, ok := consoles.xbox_image(fi.fullpath)
+	if !ok do return {}, false
+	g := rom_game(fi, label, platform, serial, hash = false)
 	if title != "" {
 		delete(g.title)
 		g.title = strings.clone(title)
@@ -678,16 +746,25 @@ ps3_iso_game :: proc(fi: os.File_Info, label: string) -> (Game, bool) {
 	return g, true
 }
 
-// An original Xbox image (.iso / .xiso, consoles.xbox_iso_info), played by xemu (EXT_EMU_DEFAULT).
-xbox_iso_game :: proc(fi: os.File_Info, label: string) -> (Game, bool) {
-	title, serial, ok := consoles.xbox_iso_info(fi.fullpath)
+// An Xbox 360 Arcade / Games on Demand package (consoles.x360_package_info): a file without extension.
+x360_package_game :: proc(fi: os.File_Info, label: string) -> (Game, bool) {
+	// Data0000...: a Games on Demand package's own data files, up to 160 MB each
+	if fi.size < 0x2000 || strings.has_prefix(fi.name, "Data") do return {}, false
+	title, serial, ok := consoles.x360_package_info(fi.fullpath)
 	if !ok do return {}, false
-	g := rom_game(fi, label, .XBOX, serial, hash = false)
+	g := rom_game(fi, label, .X360, serial, hash = false)
 	if title != "" {
 		delete(g.title)
 		g.title = strings.clone(title)
 	}
 	return g, true
+}
+
+// An extracted Xbox 360 game: rom_path is its folder, retro_play / ext_emu_play start the default.xex in it.
+x360_folder_game :: proc(fi: os.File_Info, label: string) -> (Game, bool) {
+	xex := tjoin({fi.fullpath, consoles.X360_EXE})
+	if !os.is_file(xex) do return {}, false
+	return rom_game(fi, label, .X360, consoles.x360_xex_id(xex), hash = false), true
 }
 
 // ======== Switch updates / DLC ========
@@ -860,7 +937,10 @@ vita_zip_cache: map[string]Vita_Cached
 
 vita_zip_lookup :: proc(fi: os.File_Info) -> Vita_Cached {
 	key := fmt.tprintf("%s|%d|%v", fi.fullpath, fi.size, fi.modification_time)
-	if v, ok := vita_zip_cache[key]; ok do return v
+	{
+		sync.guard(&scan_cache_lock)
+		if v, ok := vita_zip_cache[key]; ok do return v
+	}
 	info, ok := consoles.vita_zip_info(fi.fullpath)
 	v := Vita_Cached{ok = ok}
 	if ok {
@@ -868,6 +948,7 @@ vita_zip_lookup :: proc(fi: os.File_Info) -> Vita_Cached {
 		v.icon = slice.clone(info.icon)
 		v.vitamin = info.vitamin
 	}
+	sync.guard(&scan_cache_lock)
 	vita_zip_cache[strings.clone(key)] = v
 	return v
 }
@@ -885,7 +966,12 @@ vita_folder_game :: proc(fi: os.File_Info, label: string) -> (Game, bool) {
 }
 
 vita_game :: proc(fi: os.File_Info, label, title, title_id: string, icon: []byte) -> Game {
-	g := rom_game(fi, label, .VITA, title_id, hash = false)
+	return dump_game(fi, label, .VITA, title, title_id, icon)
+}
+
+// A dump that names itself: its title (unless a plugin has a better one) and its icon as box art.
+dump_game :: proc(fi: os.File_Info, label: string, platform: Retro_Platform, title, title_id: string, icon: []byte) -> Game {
+	g := rom_game(fi, label, platform, title_id, hash = false)
 	if title != "" && g.title == rom_display_title(g.rom_name) {
 		delete(g.title)
 		g.title = strings.clone(title)
@@ -910,6 +996,78 @@ vita_is_vitamin :: proc(path: string) -> bool {
 	}
 	info, ok := consoles.vita_zip_info(path)
 	return ok && info.vitamin
+}
+
+vita_vitamin_refused :: proc(path: string) -> string {
+	return fmt.tprintf("%s is a Vitamin dump: Vita3K needs a NoNpDrm dump (with sce_sys/package/work.bin)", filepath.base(path))
+}
+
+// ======== PlayStation 4 ========
+
+// PS4 games (consoles/ps4.odin): a folder with eboot.bin in it, or a .pkg. rom = the folder or the .pkg,
+// serial = the title ID.
+
+// "path|size|mtime" of a .pkg -> what it holds (also "not a PS4 package"), as for vita_zip_cache.
+Ps4_Cached :: struct {
+	ok:   bool,
+	info: consoles.Ps4_Info,
+}
+ps4_pkg_cache: map[string]Ps4_Cached
+
+ps4_pkg_lookup :: proc(fi: os.File_Info) -> Ps4_Cached {
+	key := fmt.tprintf("%s|%d|%v", fi.fullpath, fi.size, fi.modification_time)
+	{
+		sync.guard(&scan_cache_lock)
+		if v, ok := ps4_pkg_cache[key]; ok do return v
+	}
+	info, ok := consoles.ps4_pkg_info(fi.fullpath)
+	v := Ps4_Cached{ok = ok}
+	if ok do v.info = {strings.clone(info.title), strings.clone(info.title_id), strings.clone(info.category), slice.clone(info.icon)}
+	sync.guard(&scan_cache_lock)
+	ps4_pkg_cache[strings.clone(key)] = v
+	return v
+}
+
+ps4_pkg_game :: proc(fi: os.File_Info, label: string) -> (Game, bool) {
+	v := ps4_pkg_lookup(fi)
+	if !v.ok || !consoles.ps4_is_game(v.info) do return {}, false // an update or DLC: taken from beside its game
+	return dump_game(fi, label, .PS4, v.info.title, v.info.title_id, v.info.icon), true
+}
+
+ps4_folder_game :: proc(fi: os.File_Info, label: string) -> (Game, bool) {
+	info, ok := consoles.ps4_dir_info(fi.fullpath)
+	if !ok do return {}, false
+	return dump_game(fi, label, .PS4, info.title, info.title_id, info.icon), true
+}
+
+// The names of the updates and DLC of a .pkg game: the packages of its title ID beside it, which is where
+// the core looks for them (temp). `cached` = false on worker threads.
+ps4_addons_of :: proc(rom, title_id: string, cached := true) -> []string {
+	out := make([dynamic]string, context.temp_allocator)
+	if title_id == "" || !has_ext(rom, ".pkg") do return out[:]
+	fis, _ := list_dir(filepath.dir(rom))
+	for fi in fis {
+		if fi.type != .Regular || !has_ext(fi.name, ".pkg") || eq_fold(fi.name, filepath.base(rom)) do continue
+		info: consoles.Ps4_Info
+		ok: bool
+		if cached {
+			v := ps4_pkg_lookup(fi)
+			info, ok = v.info, v.ok
+		} else {
+			info, ok = consoles.ps4_pkg_info(fi.fullpath)
+		}
+		if ok && !consoles.ps4_is_game(info) && eq_fold(info.title_id, title_id) do append(&out, fi.name)
+	}
+	return out[:]
+}
+
+// The update and mods folders beside a PS4 folder game, as what follows its name ("-UPDATE", temp).
+ps4_overlays_of :: proc(root: string) -> []string {
+	out := make([dynamic]string, context.temp_allocator)
+	dir := strings.trim_right(root, "\\/")
+	if !os.is_file(tjoin({dir, consoles.PS4_EXE})) do return out[:]
+	for s in consoles.PS4_OVERLAYS do if os.is_dir(fmt.tprintf("%s%s", dir, s)) do append(&out, s)
+	return out[:]
 }
 
 // The focused 3DS ROM (temp), "" = none.
@@ -1007,11 +1165,16 @@ ecm_game :: proc(fi: os.File_Info, label: string) -> (Game, bool) {
 	inner := filepath.stem(fi.name) // "Game (Disc 1).bin"
 	if !has_ext(inner, ".bin", ".img", ".iso") do return {}, false
 	key := fmt.tprintf("%s|%d|%v", fi.fullpath, fi.size, fi.modification_time)
+	sync.mutex_lock(&scan_cache_lock)
 	serial, ok := ecm_serial_cache[key]
+	sync.mutex_unlock(&scan_cache_lock)
 	if !ok {
 		serial, ok = consoles.ecm_ps1_serial(fi.fullpath)
 		if !ok do serial, ok = consoles.serial_from_name(inner)
-		if ok do ecm_serial_cache[strings.clone(key)] = strings.clone(serial)
+		if ok {
+			sync.guard(&scan_cache_lock)
+			ecm_serial_cache[strings.clone(key)] = strings.clone(serial)
+		}
 	}
 	if !ok do return {}, false
 	return rom_game(fi, label, .PS1, serial, hash = false, name = filepath.stem(inner)), true
@@ -1020,7 +1183,11 @@ ecm_game :: proc(fi: os.File_Info, label: string) -> (Game, bool) {
 rom_crc :: proc(fi: os.File_Info) -> string {
 	if fi.size <= 0 || fi.size > ROM_MAX_HASH_SIZE do return ""
 	key := fmt.tprintf("%s|%d|%v", fi.fullpath, fi.size, fi.modification_time)
-	if v, ok := rom_crc_cache[key]; ok do return v
+	{
+		sync.guard(&scan_cache_lock)
+		if v, ok := rom_crc_cache[key]; ok do return v
+	}
+	if scan_no_hash do return ""
 	data, err := os.read_entire_file(fi.fullpath, context.allocator)
 	if err != nil do return ""
 	defer delete(data)
@@ -1028,6 +1195,7 @@ rom_crc :: proc(fi: os.File_Info) -> string {
 	// SNES copier header: No-Intro hashes the ROM without it
 	if has_ext(fi.name, ".sfc", ".smc") do body = consoles.snes_rom_body(body)
 	v := fmt.aprintf("%08X", hash.crc32(body))
+	sync.guard(&scan_cache_lock)
 	rom_crc_cache[strings.clone(key)] = v
 	return v
 }

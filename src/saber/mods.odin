@@ -970,10 +970,10 @@ lua_mod_game_rect :: proc "c" (L: ^lua_State) -> c.int {
 
 // Riivolution XML parsing and the descriptor format are in consoles/wii.odin.
 
-// Platforms whose mods are files handed to the emulator (no mod.lua needed): external emulators
-// (Switch -> Eden), Wii (Riivolution + texture packs -> Dolphin core) and GameCube (texture packs).
+// Platforms whose mods are files handed to the emulator (no mod.lua needed): external emulators,
+// Switch (Eden, core or app), Wii (Riivolution + texture packs -> Dolphin core) and GameCube (texture packs).
 mods_file_platform :: proc(p: Retro_Platform) -> bool {
-	return platform_external(p) || p == .WII || p == .GC
+	return platform_external(p) || p == .SWITCH || p == .WII || p == .GC
 }
 
 // mod.ini's `choice=<option>=<n>` lines: option name / id -> choice (temp).
@@ -1191,7 +1191,8 @@ pc_mod_play :: proc(g: ^Game, l: Mod_Launcher) -> (ok: bool, err: string) {
 //   PRESETS        pick one: turns on exactly the mods it lists, the rest off
 //   UPDATES & DLC  Switch games only, when they have any (library.odin switch_addons): an on / off
 //                  switch per update / DLC file, saved in APP/savedata/content/switch/<title id>.ini
-//                  (`off=<file name>`) and handed to the emulator as ctx.content
+//                  (`off=<file name>`) and handed to the core (switch_prepare) or, as ctx.content,
+//                  to the app's script
 // Each mod folder may carry (all optional):
 //   thumbnail.png / .jpg / .webp (or preview.*)   a 16:9 picture for the list and the details
 //   mod.ini   name=, author=, version=, description= (several description= lines = paragraphs);

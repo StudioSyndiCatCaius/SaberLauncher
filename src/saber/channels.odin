@@ -34,6 +34,7 @@ package saber
 //   Text_Width(text [, size])                          Draw_Image(path, x, y, w, h [, {fit=, alpha=, radius=}])
 //   Draw_Shader(path, x, y, w, h [, {alpha=, radius=}])  a Shadertoy-style .glsl (like thumbnail.glsl), e.g. bkg.glsl
 //   Image_Size(path) -> w, h | nil                     Draw_Wallpaper()   Draw_Panel(x, y, w, h [, focused])
+//   Image_State(path | url) -> "ready" | "loading" | "failed" | nil (not asked for yet); never starts loading it
 //   Input() -> {up, down, left, right, a, b, x, y, lb, rb, start} (pressed this frame)
 //   Mouse() -> x, y, clicked, down                     Screen_Size() -> w, h      Time() -> seconds
 //   Play_Sfx("click" | "back" | "over" | "start")     Channel_Close()
@@ -41,6 +42,7 @@ package saber
 //   Style_Get() -> {wallpaper, music, ui_shaders, ui_theme}     Style_List(kind) -> {names}
 //   Style_Set(kind [, name]) -> true | nil, err: re-reads WALLPAPER_DIR / MUSIC_DIR / THEMES_DIR and applies
 //     (after the frame, saved to Saber.ini); kind = "wallpaper" | "music" | "ui_shaders" | "ui_theme"
+//   Vault_*, Install_Status, Install_Cancel: games kept in folders on the PC (vault.odin)
 //   Colors: "#rrggbb[aa]", {r, g, b [, a]}, or a theme name: text muted accent warn bg panel white black.
 //   fit: "stretch" (default) | "cover" | "contain". align: "left" | "center" | "right".
 //
@@ -802,6 +804,7 @@ CHANNEL_API := [?]struct {
 	{"Draw_Platform_Icon", lua_ch_draw_platform_icon},
 	{"Draw_Shader", lua_ch_draw_shader},
 	{"Image_Size", lua_ch_image_size},
+	{"Image_State", lua_ch_image_state},
 	{"Draw_Wallpaper", lua_ch_draw_wallpaper},
 	{"Draw_Panel", lua_ch_draw_panel},
 	{"Input", lua_ch_input},
@@ -824,6 +827,21 @@ CHANNEL_API := [?]struct {
 	{"Style_Set", lua_ch_style_set},
 	{"Style_List", lua_ch_style_list},
 	{"Play_Music", lua_ch_play_music},
+	// games kept in folders on the PC, and the running copy (vault.odin)
+	{"Vault_Scan", lua_vault_scan},
+	{"Vault_State", lua_vault_state},
+	{"Vault_Games", lua_vault_games},
+	{"Vault_Installed", lua_vault_installed},
+	{"Vault_Install", lua_vault_install},
+	{"Vault_Device", lua_vault_device},
+	{"Vault_Cover", lua_vault_cover},
+	{"Vault_Covered", lua_vault_covered},
+	{"Vault_Play", lua_vault_play},
+	{"Vault_Drives", lua_vault_drives},
+	{"Vault_Browse", lua_vault_browse},
+	{"Vault_Browsed", lua_vault_browsed},
+	{"Install_Status", lua_install_status},
+	{"Install_Cancel", lua_install_cancel},
 }
 
 // The Gui widget library, run in every channel state before channel.lua (see src/GUI.md).
@@ -1022,7 +1040,7 @@ draw_channel_frame :: proc(w, h: f32) {
 	for clip_n > chan.clip_base do pop_clip() // a frame that errored (or forgot Draw_Unclip)
 	chan.text_capture = ok && chan.text_capture_next
 	chan.in_frame = false
-	if len(chan.hints) > 0 do draw_hints(w, h, chan.hints[:])
+	if len(chan.hints) > 0 && !device_menu.open do draw_hints(w, h, chan.hints[:])
 	chan.inp = {}
 	chan.frames += 1
 	if !ok do chan.close_req = true
@@ -1298,6 +1316,17 @@ lua_ch_image_size :: proc "c" (L: ^lua_State) -> c.int {
 	return 2
 }
 
+lua_ch_image_state :: proc "c" (L: ^lua_State) -> c.int {
+	context = runtime.default_context()
+	path := lua_plugin_path(L, lua_string(L, 1))
+	state := ""
+	if is_url(path) do state = url_image_state(path)
+	else if img, found := chan.images[path]; found do state = img.ok ? "ready" : "failed"
+	if state == "" do lua_pushnil(L)
+	else do lua_pushstring(L, text_cs(state))
+	return 1
+}
+
 lua_ch_draw_wallpaper :: proc "c" (L: ^lua_State) -> c.int {
 	context = runtime.default_context()
 	if !ch_in_frame(L, "Draw_Wallpaper") do return lua_error(L)
@@ -1338,7 +1367,7 @@ lua_ch_input :: proc "c" (L: ^lua_State) -> c.int {
 lua_ch_mouse :: proc "c" (L: ^lua_State) -> c.int {
 	context = runtime.default_context()
 	m := rl.GetMousePosition()
-	free := chan.L == L && !chan.menu_open && !pview.open && !plugin_dialog_open()
+	free := ch_free(L)
 	lua_pushnumber(L, f64(m.x))
 	lua_pushnumber(L, f64(m.y))
 	lua_pushboolean(L, free && rl.IsMouseButtonPressed(.LEFT) ? 1 : 0)
@@ -1381,7 +1410,7 @@ lua_ch_close :: proc "c" (L: ^lua_State) -> c.int {
 // Gui primitives (used by gui.lua, available to every channel)
 
 ch_free :: proc(L: ^lua_State) -> bool {
-	return chan.L == L && !chan.menu_open && !pview.open && !plugin_dialog_open()
+	return chan.L == L && !chan.menu_open && !pview.open && !plugin_dialog_open() && !device_menu.open
 }
 
 // Draw_Clip(x, y, w, h): later drawing is cut to this rect (nests, intersecting) until Draw_Unclip()

@@ -23,7 +23,9 @@ if (Test-Path -LiteralPath $estPath) {
 
 $psi = New-Object System.Diagnostics.ProcessStartInfo
 $psi.FileName = 'odin'
-$psi.Arguments = 'build src/saber -out:APP\Saber.exe -subsystem:windows -o:speed -vet-unused-imports -resource:res/saber.rc'
+# 8 MB of stack, as rpcs3.exe has: the libretro cores run on Saber's main thread, and the linker's
+# 1 MB was not enough for RPCS3 to analyse the PS3 firmware (Saber vanished as the game started)
+$psi.Arguments = 'build src/saber -out:APP\Saber.exe -subsystem:windows -o:speed -vet-unused-imports -resource:res/saber.rc -extra-linker-flags:/STACK:8388608'
 $psi.WorkingDirectory = (Get-Location).Path
 $psi.UseShellExecute = $false
 $psi.RedirectStandardOutput = $true

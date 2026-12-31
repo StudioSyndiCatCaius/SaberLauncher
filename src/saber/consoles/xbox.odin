@@ -5,9 +5,9 @@ import "core:os"
 import "core:strings"
 import "core:unicode/utf16"
 
-// Original Xbox: XISO images (the XDVDFS game partition on its own, what extract-xiso makes and xemu
-// boots). Full redump images (a DVD-video partition first, the game at XBOX_REDUMP_OFFSET) are
-// recognised too but xemu can't boot them: playing one explains it (ext_emu_play).
+// Original Xbox: XISO images (the XDVDFS game partition on its own, what extract-xiso makes) and
+// full redump images (a DVD-video partition first, the game at XBOX_REDUMP_OFFSET). The xemu core boots
+// both; the xemu app only XISOs, so without the core playing a redump image explains it (ext_emu_play).
 // Title + serial come from default.xbe's certificate ("Halo", title ID 0x4D530004 -> "MS-004").
 
 XISO_MAGIC :: "MICROSOFT*XBOX*MEDIA"
@@ -16,10 +16,11 @@ XISO_HEADER_LBA :: 32                // volume descriptor, relative to the parti
 
 XBOX_REDUMP_OFFSET :: i64(0x18300000) // XGD1 game partition in a full redump image
 
-// Offset of the XDVDFS partition in an image: 0 for an XISO, XBOX_REDUMP_OFFSET for a full image.
+// Offset of the XDVDFS partition in an image: 0 for an XISO, XBOX_REDUMP_OFFSET for a full image, or where
+// an Xbox 360 disc has it (xbox360.odin).
 xbox_iso_partition :: proc(f: ^os.File) -> (offset: i64, ok: bool) {
 	magic: [len(XISO_MAGIC)]byte
-	for off in ([]i64{0, XBOX_REDUMP_OFFSET}) {
+	for off in ([]i64{0, XBOX_REDUMP_OFFSET, X360_XGD2_OFFSET, X360_XGD3_OFFSET}) {
 		if n, _ := os.read_at(f, magic[:], off + XISO_HEADER_LBA * ISO_SECTOR); n == len(magic) && string(magic[:]) == XISO_MAGIC {
 			return off, true
 		}
@@ -29,7 +30,7 @@ xbox_iso_partition :: proc(f: ^os.File) -> (offset: i64, ok: bool) {
 
 // A file in an XDVDFS directory (binary tree of entries: u16 left / right child in dwords, u32
 // sector, u32 size, u8 attributes, u8 name length, name). Every node is visited, so name order
-// doesn't matter. Root only: Saber only needs default.xbe.
+// doesn't matter. Root only: Saber only needs default.xbe / default.xex.
 xiso_find :: proc(f: ^os.File, part: i64, name: string) -> (sector, size: u32, ok: bool) {
 	hdr: [28]byte
 	if n, _ := os.read_at(f, hdr[:], part + XISO_HEADER_LBA * ISO_SECTOR); n != len(hdr) do return
@@ -83,7 +84,7 @@ xbe_info :: proc(xbe: []byte) -> (title, serial: string) {
 	return
 }
 
-// A full redump image rather than an XISO (xemu can't boot those; checked when played).
+// A full redump image rather than an XISO (the xemu app can't boot those; checked when played).
 xbox_iso_is_redump :: proc(path: string) -> bool {
 	f, err := os.open(path)
 	if err != nil do return false
@@ -92,17 +93,23 @@ xbox_iso_is_redump :: proc(path: string) -> bool {
 	return ok && part != 0
 }
 
-// An original Xbox image (.iso / .xiso, played by xemu): title + serial from default.xbe's
-// certificate (temp; "" when unreadable). ok = false: not an Xbox image.
-xbox_iso_info :: proc(path: string) -> (title, serial: string, ok: bool) {
+// An Xbox (.XBOX: title + serial from default.xbe's certificate) or Xbox 360 image (.X360: the title ID
+// from default.xex; the disc has no readable title). Temp strings, "" when unreadable. ok = false: neither.
+xbox_image :: proc(path: string) -> (platform: Platform, title, serial: string, ok: bool) {
 	f, err := os.open(path)
 	if err != nil do return
 	defer os.close(f)
 	part, is_xbox := xbox_iso_partition(f)
 	if !is_xbox do return
+	if sector, size, found := xiso_find(f, part, X360_EXE); found {
+		head := make([]byte, min(size, 64 * 1024), context.temp_allocator)
+		n, _ := os.read_at(f, head, part + i64(sector) * ISO_SECTOR)
+		return .X360, "", xex_title_id(head[:max(n, 0)]), true
+	}
+	if part == X360_XGD2_OFFSET || part == X360_XGD3_OFFSET do return .X360, "", "", true
 	if sector, size, found := xiso_find(f, part, "default.xbe"); found && size > 0 {
 		head := make([]byte, min(size, 64 * 1024), context.temp_allocator)
 		if n, _ := os.read_at(f, head, part + i64(sector) * ISO_SECTOR); n == len(head) do title, serial = xbe_info(head)
 	}
-	return title, serial, true
+	return .XBOX, title, serial, true
 }

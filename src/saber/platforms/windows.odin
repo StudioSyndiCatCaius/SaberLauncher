@@ -1367,6 +1367,7 @@ XInput_State :: struct {
 XINPUT_GUIDE :: 0x0400
 
 xinput_get_state_ex: proc "system" (user: u32, state: ^XInput_State) -> u32
+xinput_set_state: proc "system" (user: u32, vibration: ^[2]u16) -> u32 // heavy, light motor
 xinput_loaded: bool
 xinput_connected: [4]bool
 xinput_probe_at: f64
@@ -1379,6 +1380,7 @@ xinput_init :: proc() {
 		if mod == nil do continue
 		if p := win.GetProcAddress(mod, transmute(cstring)uintptr(100)); p != nil {
 			xinput_get_state_ex = auto_cast p
+			xinput_set_state = auto_cast win.GetProcAddress(mod, "XInputSetState")
 			xinput_connected = {true, true, true, true}
 			return
 		}
@@ -1427,6 +1429,23 @@ xinput_pad :: proc() -> (pad: Pad_State, ok: bool) {
 		pad.rt = max(pad.rt, f32(st.rt) / 255)
 	}
 	return
+}
+
+// Sets the motors of the nth connected XInput pad (they keep going until set to 0).
+pad_rumble :: proc(nth: int, heavy, light: u16) {
+	xinput_init()
+	if xinput_get_state_ex == nil || xinput_set_state == nil do return
+	left := nth
+	for i in 0 ..< 4 {
+		st: XInput_State
+		if !xinput_connected[i] || xinput_get_state_ex(u32(i), &st) != 0 do continue
+		if left == 0 {
+			v := [2]u16{heavy, light}
+			xinput_set_state(u32(i), &v)
+			return
+		}
+		left -= 1
+	}
 }
 
 // ---------------------------------------------------------------------------

@@ -119,6 +119,7 @@ import "core:strings"
 //   xinput_init()
 //   xinput_guide_down() -> bool
 //   xinput_pad() -> (pad: Pad_State, ok: bool)
+//   pad_rumble(nth: int, heavy, light: u16)   (nth = among the connected XInput pads)
 //
 // Synthetic mouse (virtual cursor)
 //   mouse_move(dx, dy: int)

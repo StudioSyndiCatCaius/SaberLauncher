@@ -7,7 +7,7 @@ import "core:path/filepath"
 import "core:strconv"
 import "core:strings"
 
-// Nintendo Switch dumps (.nsp / .nsz / .xci / .xcz / .nro), played by an external emulator (Eden).
+// Nintendo Switch dumps (.nsp / .nsz / .xci / .xcz / .nro), played by Eden (its libretro core, else the app).
 // A dump is the game itself, an update or a DLC; only games get a card (switch_file_info), updates
 // and DLC beside a game are listed in its Mods menu (library.odin switch_addons) and handed to the
 // emulator.

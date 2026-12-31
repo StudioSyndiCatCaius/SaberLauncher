@@ -471,7 +471,7 @@ draw_footer :: proc(w, h: f32) {
 	case app.power_open, game_menu.open, home_menu.open, bios_menu.open, app_menu.open: draw_hints(w, h, []Hint{{"A", "Select"}, {"B", "Back"}})
 	case chan.preview: draw_hints(w, h, []Hint{{"A", CHANNEL_PREVIEW_LABELS[chan.preview_btn]}, {"B", "Back"}})
 	case bkg_picker.open: draw_hints(w, h, []Hint{{"A", "Set Background"}, {"B", "Back"}})
-	case device_menu.open: draw_hints(w, h, []Hint{{"LEFT / RIGHT", "Change"}, {"A", "Select"}, {"B", "Back"}})
+	case device_menu.open: draw_hints(w, h, DEVICE_HINTS)
 	case mods_menu.open: draw_hints(w, h, []Hint{{"A", mods_menu.tab == 0 ? "Toggle" : "Use Preset"}, {"LB / RB", "Tabs"}, {"B", "Back"}})
 	case drives_menu.open, tabs_menu.open: draw_hints(w, h, []Hint{{"A", "Toggle"}, {"B", "Done"}})
 	case app.dropdown_open: draw_hints(w, h, []Hint{{"A", "Choose"}, {"B", "Close"}})
@@ -563,9 +563,17 @@ CARD_KIND_COL := [Card_Kind]rl.Color {
 	.Steam    = {56, 92, 176, 255},  // navy (lighter than the banner: it tints dark glass)
 }
 
-// A platform with no libretro core candidates is played by an external emulator app.
+// Played by an external emulator app: a platform with no libretro core candidates, or one that has an
+// app as well (Xbox) while none of its cores is installed (emu_scan_cores).
 platform_external :: proc(p: Retro_Platform) -> bool {
-	return p != .None && len(RETRO_CORES[p]) == 0
+	if p == .None do return false
+	return len(RETRO_CORES[p]) == 0 || (platform_has_app(p) && emu_installed[p] == 0)
+}
+
+// An emulator app can play it (EXT_EMU_DEFAULT), whether or not a core does. These consoles' images are
+// several GB, so they are never hashed.
+platform_has_app :: proc(p: Retro_Platform) -> bool {
+	return EXT_EMU_DEFAULT[p].exe != ""
 }
 
 game_kind :: proc(g: ^Game) -> (Card_Kind, string) {

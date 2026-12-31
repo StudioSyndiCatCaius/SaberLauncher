@@ -11,6 +11,7 @@ import "core:path/filepath"
 import "core:slice"
 import "core:strconv"
 import "core:strings"
+import "core:unicode/utf8"
 import mz "../minizip"
 import rl "vendor:raylib"
 import "platforms"
@@ -817,6 +818,11 @@ game_set_box :: proc(g: ^Game, path: string) {
 		g.box_img, _ = load_image_smooth(path)
 		return
 	}
+	if scan_no_art { // the vault: only which cover it is
+		delete(g.box_file)
+		g.box_file = strings.clone(path)
+		return
+	}
 	unload_tex(&g.box, &g.has_box)
 	delete(g.box_file)
 	g.box_file = strings.clone(path)
@@ -1331,7 +1337,8 @@ draw_process_dialog :: proc(d: ^Plugin_Dialog, w, h: f32) {
 	if ui_button("pdlg-cancel", {r.x + 24, r.y + 146, r.width - 48, 54}, "Cancel", true, true) && d.opened do d.clicked = true
 }
 
-// Greedy word wrap; explicit newlines are kept.
+// Greedy word wrap; explicit newlines are kept. A word wider than a line (a file's path) is broken, after
+// a slash if there is one.
 wrap_text :: proc(text: string, size, max_w: f32) -> []string {
 	lines := make([dynamic]string, context.temp_allocator)
 	para_it := text
@@ -1345,6 +1352,19 @@ wrap_text :: proc(text: string, size, max_w: f32) -> []string {
 				line = word
 			} else {
 				line = try
+			}
+			for measure_t(line, size) > max_w { // only ever a single word
+				fits, slash := 0, 0
+				for r, i in line {
+					end := i + utf8.rune_size(r)
+					if fits > 0 && measure_t(line[:end], size) > max_w do break
+					fits = end
+					if r == '\\' || r == '/' do slash = end
+				}
+				if fits >= len(line) do break // one wide character
+				cut := slash if slash > fits / 2 else fits
+				append(&lines, line[:cut])
+				line = line[cut:]
 			}
 		}
 		append(&lines, line)

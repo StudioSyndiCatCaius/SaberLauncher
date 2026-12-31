@@ -47,6 +47,16 @@ ps_iso_id :: proc(path: string) -> (platform: Platform, serial: string, ok: bool
 	return
 }
 
+// The title a PSP image gives itself (PSP_GAME/PARAM.SFO; temp, "" = unreadable): the proper name of a
+// file named after its release ("Dissidia_012_..._USA_PSP-GROUP.iso").
+psp_iso_title :: proc(path: string) -> string {
+	f, err := os.open(path)
+	if err != nil do return ""
+	defer os.close(f)
+	sfo, _ := iso_file_find(f, "PSP_GAME/PARAM.SFO", 256 * 1024, context.temp_allocator)
+	return sfo_string(sfo, "TITLE")
+}
+
 Cue_Bin :: struct {
 	f:      ^os.File,
 	sector: i64, // bytes per sector in the .bin

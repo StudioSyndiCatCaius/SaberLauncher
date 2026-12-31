@@ -3,6 +3,7 @@ package saber
 import "base:runtime"
 import "core:c"
 import "core:dynlib"
+import "core:encoding/endian"
 import "core:fmt"
 import "core:hash"
 import "core:mem"
@@ -55,7 +56,9 @@ RETRO_PLATFORM_NAME := [Retro_Platform]string {
 	.N3DS  = "Nintendo 3DS",
 	.SWITCH = "Nintendo Switch",
 	.XBOX  = "Xbox",
+	.X360  = "Xbox 360",
 	.VITA  = "PlayStation Vita",
+	.PS4   = "PlayStation 4",
 }
 RETRO_PLATFORM_DIR := [Retro_Platform]string {
 	.None  = "",
@@ -81,10 +84,13 @@ RETRO_PLATFORM_DIR := [Retro_Platform]string {
 	.N3DS  = "3ds",
 	.SWITCH = "switch",
 	.XBOX  = "xbox",
+	.X360  = "xbox360",
 	.VITA  = "psvita",
+	.PS4   = "ps4",
 }
 
-// First core found wins. An empty list = an external emulator platform (platform_external).
+// First core found wins. An empty list = an external emulator platform; one that also has an emulator
+// app (Xbox, Xbox 360, PS Vita: EXT_EMU_DEFAULT) uses the app while none of its cores is installed (platform_external).
 RETRO_CORES := [Retro_Platform][]string {
 	.None  = {},
 	.PS1   = {"swanstation_libretro.dll", "mednafen_psx_hw_libretro.dll", "mednafen_psx_libretro.dll", "pcsx_rearmed_libretro.dll"},
@@ -107,11 +113,14 @@ RETRO_CORES := [Retro_Platform][]string {
 	.WII   = {"dolphin_libretro.dll"},
 	.PS3   = {"rpcs3_libretro.dll"},
 	.N3DS  = {"azahar_libretro.dll", "citra_libretro.dll"},
-	.SWITCH = {},
-	.XBOX  = {},
-	.VITA  = {},
+	.SWITCH = {"eden_libretro.dll"},
+	.XBOX  = {"xemu_libretro.dll"},
+	.X360  = {"xenia_edge_libretro.dll"},
+	.VITA  = {"vita3k_libretro.dll"},
+	.PS4   = {"shadps4_libretro.dll"},
 }
 
+// Where Saber wants something else than the core's own default.
 // Saber only presents software frames, so make cores pick their software renderer.
 // Dual-screen cores default to side-by-side (Saber is always landscape).
 // 3DS: large top screen on the left, smaller bottom screen on the right
@@ -123,6 +132,7 @@ RETRO_OPTION_DEFAULTS := [?][2]string {
 	{"desmume_screens_layout", "left/right"},
 	{"citra_layout_option", "large_screen"},
 	{"citra_swap_screen", "Top"},
+	{"rpcs3_savestate_compatible", "enabled"}, // some PS3 games refuse every save state without it (2% more processor load)
 }
 
 // Same setting, different value text between cores. Either spelling counts.
@@ -232,6 +242,9 @@ Retro :: struct {
 	single_samples:  [dynamic]i16,
 	controller_ports: int,
 	controller_dev:  u32,
+	rumble:          [4][2]u16, // what the core wants each port's motors at (heavy, light)
+	rumble_sent:     [4][2]u16, // what the pads were last set to
+	rumble_pad:      [4]int,    // the port's pad among the XInput pads (retro_update_input), -1 = not one
 	wii_pad:         string, // dolphin_wiimote_default_device for this game (wii_pad_device)
 
 	system_dir_c:    cstring,
@@ -255,6 +268,12 @@ Retro :: struct {
 	osd_buf:         [128]u8,
 	osd:             string,
 	osd_until:       f64,
+	refused_buf:     [160]u8, // retro_state_refused
+	osd_mute:        bool, // the core's own messages aren't shown (retro_state_try)
+	core_msg:        string, // the core's last message, and whether it closed the game itself: together
+	core_closed:     bool,   // the reason a PS Vita game didn't start (retro_play)
+	shown:           bool,   // the core has handed over a picture
+	touch:           [2]Retro_Touch, // PS Vita: front screen, rear touchpad (retro_update_touch)
 
 	log_lock:        sync.Mutex,
 	log_file:        ^os.File,
@@ -606,13 +625,21 @@ retro_play :: proc(g: ^Game) -> (ok: bool, err: string) {
 	cue: string
 	if is_rom {
 		if !os.exists(g.rom_path) do return false, fmt.tprintf("Couldn't find %s", g.rom_path)
-		if g.platform == .PS3 && has_ext(g.rom_path, ".iso") {
-			// RPCS3 can't open .iso images: boot an extracted copy (made on first play)
-			ps3_ok: bool
-			ps3_err: string
-			if cue, ps3_ok, ps3_err = ps3_prepare(g); !ps3_ok do return false, ps3_err
+		if g.platform == .PS3 && os.is_dir(g.rom_path) {
+			_, _, eboot, found := consoles.ps3_dir_info(g.rom_path)
+			if !found do return false, fmt.tprintf("%s has no PS3 game in it anymore", g.rom_path)
+			cue = strings.clone(eboot)
+		} else if g.platform == .X360 {
+			boot := x360_boot_file(g)
+			if !os.exists(boot) do return false, fmt.tprintf("%s has no %s in it anymore", g.rom_path, consoles.X360_EXE)
+			cue = strings.clone(boot)
+		} else if g.platform == .PS4 {
+			if why := ps4_prepare(g); why != "" do return false, why
+			cue = strings.clone(os.is_dir(g.rom_path) ? tjoin({g.rom_path, consoles.PS4_EXE}) : g.rom_path)
 		} else if boot := wii_mods_boot(g); boot != "" {
 			cue = strings.clone(boot) // Wii mods on: Dolphin boots a game mod descriptor (mods_wii.odin)
+		} else if g.platform == .VITA && vita_is_vitamin(g.rom_path) {
+			return false, vita_vitamin_refused(g.rom_path)
 		} else {
 			cue = strings.clone(g.rom_path)
 		}
@@ -641,12 +668,17 @@ retro_play :: proc(g: ^Game) -> (ok: bool, err: string) {
 	os.make_directory(retro_dir("saves"))
 	os.make_directory(saves)
 	os.make_directory(retro_dir("system"))
-	if g.platform == .PS3 {
-		// RPCS3 installs the PS3 firmware from system/rpcs3/firmware/PS3UPDAT.PUP on first start
-		os.make_directory(retro_dir("system", "rpcs3"))
-		os.make_directory(retro_dir("system", "rpcs3", "firmware"))
+	system := retro_dir("system")
+	if g.platform == .XBOX {
+		if why := xbox_prepare(); why != "" do return false, why
+		system = retro_dir("system", XBOX_BIOS_DIR)
 	}
-	retro.system_dir_c = strings.clone_to_cstring(retro_dir("system"))
+	if g.platform == .PS3 {
+		if why := ps3_firmware_check(); why != "" do return false, why
+	}
+	if g.platform == .VITA do vita_prepare(g)
+	if g.platform == .SWITCH do switch_prepare(g)
+	retro.system_dir_c = strings.clone_to_cstring(system)
 	retro.saves_dir_c = strings.clone_to_cstring(saves)
 	retro.assets_dir_c = strings.clone_to_cstring(retro_dir())
 	retro.core_path_c = strings.clone_to_cstring(core_path)
@@ -659,7 +691,9 @@ retro_play :: proc(g: ^Game) -> (ok: bool, err: string) {
 	case:                  retro.sram_path = path_join({saves, "Memory Card.srm"})
 	}
 	retro.state_base = path_join({saves, save_key})
-	retro.save_mode = app.settings.save_mode
+	// Vita3K, Xenia, Eden and shadPS4 have no save states
+	stateless := g.platform == .VITA || g.platform == .X360 || g.platform == .SWITCH || g.platform == .PS4
+	retro.save_mode = stateless ? .None : app.settings.save_mode
 	retro_log_open()
 	retro.wii_pad = wii_pad_device(g)
 	// the game's preconfig.lua (gamedata.odin): its core options go into the overrides below
@@ -683,6 +717,16 @@ retro_play :: proc(g: ^Game) -> (ok: bool, err: string) {
 		platforms.crash_note("retro: back in the menu after %s", core_path)
 	}
 
+	sys: System_Info
+	retro.core.get_system_info(&sys)
+	if g.platform == .PS3 && has_ext(g.rom_path, ".iso") && !retro_core_takes(&sys, "iso") {
+		// an older RPCS3 core that can't open images: boot an extracted copy (made on first play)
+		eboot, extracted, why := ps3_prepare(g)
+		delete(cue)
+		if !extracted do return false, why
+		cue = eboot
+	}
+
 	// RetroArch's order: environment, init, then the other callbacks. Some cores (Mesen)
 	// only create the objects those setters write to in retro_init.
 	retro.core.set_environment(retro_environment)
@@ -696,10 +740,14 @@ retro_play :: proc(g: ^Game) -> (ok: bool, err: string) {
 	retro.game_path_c = strings.clone_to_cstring(cue)
 	delete(cue)
 	info := Game_Info{path = retro.game_path_c}
+	if g.platform == .X360 {
+		if list, index, multi := x360_disc_list(g); multi {
+			info.path = strings.clone_to_cstring(list, context.temp_allocator)
+			if retro.disk.set_initial_image != nil do retro.disk.set_initial_image(c.uint(index), retro.game_path_c)
+		}
+	}
 	if is_rom {
-		sys: System_Info
-		retro.core.get_system_info(&sys)
-		// RPCS3 says need_fullpath = false but only uses the path (and g.rom_path is the whole .iso)
+		// an older RPCS3 core says need_fullpath = false but only uses the path (and g.rom_path is the whole .iso)
 		if !sys.need_fullpath && g.platform != .PS3 {
 			data, err := os.read_entire_file(g.rom_path, context.allocator)
 			if err != nil {
@@ -713,7 +761,20 @@ retro_play :: proc(g: ^Game) -> (ok: bool, err: string) {
 	if !retro.core.load_game(&info) {
 		retro.core.deinit()
 		cd_close()
-		if g.platform == .PS3 do return false, "RPCS3 couldn't load this game (needs PS3UPDAT.PUP in APP\\libretro\\system\\rpcs3\\firmware)"
+		if g.platform == .PS3 {
+			why := retro.core_msg != "" ? fmt.tprintf(" (%s)", retro.core_msg) : ""
+			return false, fmt.tprintf("RPCS3 couldn't start this game%s. What it says is in APP\\libretro\\retro.log", why)
+		}
+		if g.platform == .XBOX do return false, "xemu couldn't start this game (what it says is in APP\\libretro\\retro.log)"
+		if g.platform == .X360 {
+			why := retro.core_msg != "" ? fmt.tprintf(" (%s)", retro.core_msg) : ""
+			return false, fmt.tprintf("Xenia couldn't start this game%s. What it says is in APP\\libretro\\retro.log", why)
+		}
+		if g.platform == .SWITCH do return false, switch_load_error(g)
+		if g.platform == .PS4 {
+			why := retro.core_msg != "" ? fmt.tprintf(" (%s)", strings.trim_prefix(retro.core_msg, "shadPS4: ")) : ""
+			return false, fmt.tprintf("shadPS4 couldn't start this game%s. What it says is in APP\\libretro\\retro.log", why)
+		}
 		if is_rom {
 			// cartridge ROMs only: disc images legitimately start with zeros (ISO system area)
 			if _, cart_rom := consoles.rom_platform(ext_lower(g.rom_path)); cart_rom && rom_is_blank(g.rom_path) {
@@ -724,6 +785,7 @@ retro_play :: proc(g: ^Game) -> (ok: bool, err: string) {
 		bios_dir := g.platform == .PS2 ? "system\\pcsx2\\bios" : "system"
 		return false, fmt.tprintf("The emulator couldn't boot this disc (missing BIOS in APP\\libretro\\%s?)", bios_dir)
 	}
+	if g.platform == .PS3 && retro.core.serialize_size() <= 0 do retro.save_mode = .None // older cores have no save states
 	retro.core.get_system_av_info(&retro.av)
 	if !retro_hw_start(i32(retro.av.geometry.max_width), i32(retro.av.geometry.max_height)) {
 		retro_hw_stop()
@@ -745,8 +807,10 @@ retro_play :: proc(g: ^Game) -> (ok: bool, err: string) {
 	started := rl.GetTime()
 	platforms.crash_note("retro: running %s", g.title)
 	retro_run_loop(g)
-	g.playtime_seconds += int(rl.GetTime() - started)
+	game_played(g, int(rl.GetTime() - started))
 	g.suspend_checked = 0
+	if retro_touch_platform(g.platform) && vcursor.on do vcursor_set(false) // Touch Screen lasts as long as the game
+	retro_rumble_stop()
 	mods_stop() // while the core is still loaded (on_stop may read memory)
 
 	platforms.crash_note("retro: quit, saving memory card")
@@ -769,7 +833,206 @@ retro_play :: proc(g: ^Game) -> (ok: bool, err: string) {
 	platforms.crash_note("retro: quit, resuming menu music")
 	theme_resume_after_game()
 	eat_input()
+	if g.platform == .VITA && retro.core_closed && !retro.shown {
+		// it prepares the game while already running (vita_prepare), so load_game never says no
+		why := retro.core_msg != "" ? fmt.tprintf(" (%s)", retro.core_msg) : ""
+		return false, fmt.tprintf("Vita3K couldn't start this game%s. What it says is in APP\\libretro\\retro.log", why)
+	}
+	if g.platform == .PS4 && retro.core_closed && (!retro.shown || retro.core_msg != "") {
+		// the emulator is a program of its own, which can fail at any time while Saber goes on
+		why := strings.trim_prefix(retro.core_msg, "shadPS4: ")
+		if !retro.shown {
+			return false, fmt.tprintf("shadPS4 couldn't start this game%s. More is in APP\\libretro\\system\\shadPS4\\log", why != "" ? fmt.tprintf(" (%s)", why) : "")
+		}
+		alert(fmt.tprintf("%s stopped", g.title), fmt.tprintf("In shadPS4, %s. More is in APP\\libretro\\system\\shadPS4\\log", why))
+	}
 	return true, ""
+}
+
+// Xbox: the core reads the files the Install BIOS card puts in system/xbox (XBOX_BIOS_DIR), the same
+// hard disk image the xemu app plays from, so saves carry over between the two. A missing hard disk
+// image is no problem (the core writes a blank one); the console's settings come along from the app.
+// Returns what's missing ("" = ready to go).
+xbox_prepare :: proc() -> string {
+	dir := retro_dir("system", XBOX_BIOS_DIR)
+	os.make_directory(dir)
+	os.make_directory(tjoin({dir, "xemu"})) // each game's cache partitions, shader cache
+	// the core also looks in system/xbox/xemu, xemu's usual place under RetroArch
+	have :: proc(dir: string, names: ..string) -> bool {
+		for n in names do if os.exists(tjoin({dir, "xemu", n})) || os.exists(tjoin({dir, n})) do return true
+		return false
+	}
+	mcpx := have(dir, "mcpx_1.0.bin")
+	bios := have(dir, "Complex_4627.bin", "Complex_4627v1.03.bin")
+	if !mcpx || !bios {
+		what := mcpx ? "Complex_4627.bin" : bios ? "mcpx_1.0.bin" : "mcpx_1.0.bin and Complex_4627.bin"
+		return fmt.tprintf("Xbox games need %s in APP\\libretro\\system\\xbox (Install BIOS copies them from a drive)", what)
+	}
+	if !have(dir, "xbox_eeprom.bin") {
+		if app_eeprom := tjoin({app.exe_dir, "savedata", "apps", "Xemu", "eeprom.bin"}); os.exists(app_eeprom) {
+			os.copy_file(tjoin({dir, "xbox_eeprom.bin"}), app_eeprom)
+		}
+	}
+	return ""
+}
+
+// PS3: the core installs the firmware by itself, on its first start, from the PS3UPDAT.PUP the Install
+// BIOS card puts in system/rpcs3/firmware; without one a game only shows a black screen. Returns what's
+// missing ("" = ready to go).
+ps3_firmware_check :: proc() -> string {
+	dir := retro_dir("system", "rpcs3")
+	os.make_directory(dir)
+	os.make_directory(tjoin({dir, "firmware"}))
+	if os.exists(tjoin({dir, "dev_flash", "sys", "external", "liblv2.sprx"})) do return "" // installed
+	for d in ([]string{tjoin({dir, "firmware"}), dir, retro_dir("system")}) {
+		if os.exists(tjoin({d, "PS3UPDAT.PUP"})) do return ""
+	}
+	return "PS3 games need PS3UPDAT.PUP in APP\\libretro\\system\\rpcs3\\firmware (Install BIOS copies it from a drive)"
+}
+
+// The file Xenia starts an Xbox 360 game from (temp): a folder game's default.xex, else the game's own.
+x360_boot_file :: proc(g: ^Game) -> string {
+	return os.is_dir(g.rom_path) ? tjoin({g.rom_path, consoles.X360_EXE}) : g.rom_path
+}
+
+// Xbox 360 games ask for their next disc by number, and the core puts it in by itself when it was started
+// from a list of them (line = disc number). Writes that list for a game whose discs are grouped on one card
+// (group_discs), with the place of the disc being played in it; not multi = nothing to list, or one is missing.
+x360_disc_list :: proc(g: ^Game) -> (list: string, index: int, multi: bool) {
+	for games in ([][]Game{app.library_games[:], app.drive_games[:]}) {
+		for &head in games {
+			if head.platform != .X360 || len(head.discs) == 0 do continue
+			index = -1
+			lines := make([dynamic]string, context.temp_allocator)
+			for k in 0 ..= len(head.discs) {
+				d := game_disc(&head, k)
+				if d == g do index = k
+				if d.disc_n == k + 1 do append(&lines, x360_boot_file(d))
+			}
+			if index < 0 do continue
+			if len(lines) != len(head.discs) + 1 do return "", 0, false
+			dir := retro_dir("system", "Xenia-Edge")
+			os.make_directory(dir)
+			list = tjoin({dir, "discs.m3u"})
+			ok := os.write_entire_file(list, strings.join(lines[:], "\n", context.temp_allocator)) == nil
+			return list, index, ok
+		}
+	}
+	return "", 0, false
+}
+
+// The core lists the extension ("iso", no dot) among the files it opens.
+retro_core_takes :: proc(sys: ^System_Info, ext: string) -> bool {
+	list := string(sys.valid_extensions)
+	for e in strings.split_iterator(&list, "|") do if eq_fold(e, ext) do return true
+	return false
+}
+
+// PS Vita: the core keeps the console's storage in system/vita3k and what the player makes (accounts,
+// saves, trophies) in saves/psvita/vita3k, laid out like the storage. It installs firmware packages it
+// finds in system/vita3k and tells them apart by name, so the ones the Install BIOS card puts in
+// system/vita (VITA_PUPS) get a second name there; each is installed once, while its part is missing.
+// A game first played with the Vita3K app brings its saves along; the app keeps its own.
+VITA_CORE_DIR :: "vita3k"
+VITA_PUPS := [?][2]string{{"PSVUPDAT.PUP", "firmware.pup"}, {"PSP2UPDAT.PUP", "font.pup"}}
+
+vita_prepare :: proc(g: ^Game) {
+	dir := retro_dir("system", VITA_CORE_DIR)
+	os.make_directory(dir)
+	for p in VITA_PUPS {
+		src, dst := retro_dir("system", VITA_BIOS_DIR, p[0]), tjoin({dir, p[1]})
+		if !os.exists(src) || files_same(src, dst, quick = true) do continue
+		os.remove(dst)
+		if !platforms.file_link(dst, src) do os.copy_file(dst, src)
+	}
+	if g.disc_serial == "" do return
+	SAVES :: "ux0/user/00/savedata"
+	theirs := tjoin({app.exe_dir, "savedata", "apps", "Vita3K", "fs", SAVES, g.disc_serial})
+	ours := tjoin({retro_dir("saves", RETRO_PLATFORM_DIR[.VITA]), VITA_CORE_DIR, SAVES, g.disc_serial})
+	if os.is_dir(theirs) && !os.exists(ours) do copy_tree(theirs, ours)
+}
+
+// Nintendo Switch: the Eden core reads the keys and firmware the Install BIOS card puts in
+// system/switch, keeps the console's storage in system/eden and the games' saves in saves/switch/eden.
+// What goes with a game (updates and DLC switched on in its Mods menu, mods switched on) is listed for
+// it in system/switch/addons.txt. A game first played with the Eden app brings its saves along, and
+// the first game of all the app's player profile, whose ID the saves are filed under; the app keeps
+// its own.
+switch_prepare :: proc(g: ^Game) {
+	_ = os.make_directory_all(retro_dir("system", SWITCH_KEYS_DIR))
+	_ = os.make_directory_all(retro_dir("system", SWITCH_FW_DIR))
+	full :: proc(path: string) -> string {
+		abs, err := filepath.abs(path, context.temp_allocator)
+		return err == nil ? abs : path
+	}
+	b := strings.builder_make(context.temp_allocator)
+	fmt.sbprintfln(&b, "game=%s", full(g.rom_path))
+	content_off, _ := mods_state_load(content_state_path(g))
+	for a in switch_addons(g) {
+		if mods_name_in(content_off[:], a.name) do continue
+		if !has_ext(a.path, ".nsp") && !has_ext(a.path, ".xci") do continue // compressed dumps: Eden can't read them
+		fmt.sbprintfln(&b, "package=%s", full(a.path))
+	}
+	for gdir in mods_game_folders(g) {
+		off, _ := mods_state_load(mods_state_path(g, gdir))
+		for mf in mods_in_folder(gdir, true) {
+			if !mods_name_in(off[:], mf.name) do fmt.sbprintfln(&b, "mod=%s", full(mf.fullpath))
+		}
+	}
+	_ = os.write_entire_file(retro_dir("system", "switch", "addons.txt"), strings.to_string(b))
+
+	theirs := tjoin({os.get_env("APPDATA", context.temp_allocator), "eden"})
+	if exe, _, found := ext_emu_resolve(.SWITCH); found {
+		if portable := tjoin({filepath.dir(exe), "user"}); os.is_dir(portable) do theirs = portable
+	}
+	PROFILES :: "nand/system/save/8000000000000010"
+	MIIS :: "nand/system/save/8000000000000030"
+	core := retro_dir("system", "eden")
+	if profile := "su/avators/profiles.dat"; os.exists(tjoin({theirs, PROFILES, profile})) && !os.exists(tjoin({core, PROFILES, profile})) {
+		copy_tree(tjoin({theirs, PROFILES}), tjoin({core, PROFILES}))
+		if os.is_dir(tjoin({theirs, MIIS})) && !os.exists(tjoin({core, MIIS})) do copy_tree(tjoin({theirs, MIIS}), tjoin({core, MIIS}))
+	}
+	id := consoles.switch_base_id(g.disc_serial)
+	if id == "" do return
+	SAVES :: "user/save/0000000000000000"
+	users, _ := list_dir(tjoin({theirs, "nand", SAVES}))
+	for u in users { // one folder per profile; all zeros = what the profiles share
+		src := tjoin({u.fullpath, id})
+		dst := tjoin({retro_dir("saves", RETRO_PLATFORM_DIR[.SWITCH]), "eden", SAVES, u.name, id})
+		if os.is_dir(src) && !os.exists(dst) do copy_tree(src, dst)
+	}
+}
+
+// PlayStation 4: the shadPS4 core keeps the console's storage, its caches and logs in system/shadPS4 and the
+// saves and trophies in saves/ps4/shadPS4. It reads what the player adds from system/shadPS4: the system
+// modules and fonts some games need, the keys for .pkg games. Returns what's missing ("" = ready to go).
+PS4_DIR :: "shadPS4"
+PS4_MODULES_DIR :: "shadPS4/sys_modules"
+PS4_PKG_KEYS :: "pkg_keys.txt"
+
+ps4_prepare :: proc(g: ^Game) -> string {
+	_ = os.make_directory_all(retro_dir("system", PS4_MODULES_DIR))
+	if os.is_dir(g.rom_path) {
+		if !os.is_file(tjoin({g.rom_path, consoles.PS4_EXE})) do return fmt.tprintf("%s has no %s in it anymore", g.rom_path, consoles.PS4_EXE)
+		return ""
+	}
+	if os.exists(retro_dir("system", PS4_DIR, PS4_PKG_KEYS)) do return ""
+	return "This game is a .pkg, which only opens with the PKG keys: put your " + PS4_PKG_KEYS + " into APP\\libretro\\system\\shadPS4 (Install BIOS copies it from a drive). A game already unpacked to a folder needs none"
+}
+
+// Why the Eden core refused a game.
+switch_load_error :: proc(g: ^Game) -> string {
+	if has_ext(g.rom_path, ".nsz") || has_ext(g.rom_path, ".xcz") {
+		return "Eden can't read compressed dumps (.nsz, .xcz): convert this one to .nsp or .xci"
+	}
+	if !os.exists(retro_dir("system", SWITCH_KEYS_DIR, "prod.keys")) {
+		return "Switch games need prod.keys in APP\\libretro\\system\\switch\\keys (Install BIOS copies it from a drive)"
+	}
+	if strings.contains(retro.core_msg, "needs the console's firmware") { // it names the whole path
+		return "This game needs the console's firmware: put its .nca files into APP\\libretro\\system\\switch\\firmware (Install BIOS copies them from a drive)"
+	}
+	why := retro.core_msg != "" ? fmt.tprintf(" (%s)", retro.core_msg) : ""
+	return fmt.tprintf("Eden couldn't start this game%s. What it says is in APP\\libretro\\retro.log", why)
 }
 
 // Name the game's states (and cartridge SRAM) are saved under. cart = a cartridge ROM,
@@ -818,6 +1081,7 @@ retro_free :: proc() {
 	delete(retro.rom_data)
 	delete(retro.sram_path)
 	delete(retro.state_base)
+	delete(retro.core_msg)
 	if retro.log_file != nil do os.close(retro.log_file)
 	retro.log_file = nil
 }
@@ -843,12 +1107,14 @@ retro_run_loop :: proc(g: ^Game) {
 		if retro.disc_letter != 0 do retro_watch_disc()
 		retro_speed_hotkey()
 		retro_update_input()
+		retro_update_touch()
 		retro_boot_skip_check()
 		mods_frame()
 		retro_run_frame()
 		retro_fast_forward(&next_frame)
-		if !resume_checked {
-			// after one frame: some cores can't take a state straight after load_game
+		// after one frame: some cores can't take a state straight after load_game. xemu starts up on
+		// its own thread and would only promise to load it later: ask once it really can.
+		if !resume_checked && (boot_platform != .XBOX || retro.core.serialize_size() > 0) {
 			resume_checked = true
 			if !retro_resume_suspended() && retro_boot_intro_frames() > 0 {
 				retro_osd("Start: skip the intro")
@@ -969,19 +1235,38 @@ retro_run_frame :: proc() {
 	retro.core.run()
 	retro_hw_end()
 	retro_flush_single_samples()
+	retro_rumble_update()
 	retro_boot_watch()
 }
 
-// Cores that emulate on their own threads in real time (RPCS3): retro_run only polls input and
+// Cores that emulate on their own threads in real time (RPCS3, xemu, shadPS4): retro_run only polls input and
 // hands over the latest frame and the audio made meanwhile, so they're paced by the clock.
 // Waiting on their audio (bursty, on the emulator's clock) stalled retro_run, and input with it.
 retro_free_running :: proc() -> bool {
-	return boot_platform == .PS3
+	return boot_platform == .PS3 || boot_platform == .XBOX || boot_platform == .PS4
+}
+
+// Eden's console runs in real time, in step with retro_run (and at the speed ENV_GET_THROTTLE_STATE says):
+// a call that is early or late costs a picture. The sound card takes its samples some 10 ms at a time, so
+// waiting for it made the calls come 8, 17 and 25 ms apart. They go by the clock, nudged by the sound.
+// The same goes for shadPS4, whose console shows a picture per call.
+retro_clock_paced :: proc() -> bool {
+	return boot_platform == .SWITCH || boot_platform == .PS4
 }
 
 // The audio ring is the clock (the core made sound this frame and runs on Saber's clock).
 retro_audio_paced :: proc() -> bool {
-	return raudio.ok && raudio.produced && !retro_free_running()
+	return raudio.ok && raudio.produced && !retro_free_running() && !retro_clock_paced()
+}
+
+// How much later the next frame should come so that the audio ring stays near the latency target: the
+// sound card's clock and the PC's differ a little, and a hitch leaves the ring short.
+retro_clock_nudge :: proc(next_frame: time.Tick) -> time.Duration {
+	if !raudio.ok || !raudio.produced do return 0
+	target := emu_audio_target_sec()
+	left := f64(retro_audio_buffered()) / raudio.rate - time.duration_seconds(time.tick_diff(time.tick_now(), next_frame))
+	if left < target / 2 do return -2 * time.Millisecond
+	return time.Duration(clamp((left - target) * 0.02, -0.00025, 0.00025) * f64(time.Second))
 }
 
 retro_display_hz :: proc() -> f64 {
@@ -1039,6 +1324,7 @@ retro_pace :: proc(next_frame: ^time.Tick) {
 	fps := retro.av.timing.fps > 0 ? retro.av.timing.fps : 60
 	fps *= emu_speed()
 	next_frame^ = time.tick_add(next_frame^, time.Duration(f64(time.Second) / fps))
+	if retro_clock_paced() do next_frame^ = time.tick_add(next_frame^, retro_clock_nudge(next_frame^))
 	ahead := time.tick_diff(time.tick_now(), next_frame^)
 	if ahead < -100 * time.Millisecond || ahead > 100 * time.Millisecond {
 		next_frame^ = time.tick_now()
@@ -1096,6 +1382,7 @@ retro_watch_disc :: proc() {
 
 retro_video_refresh :: proc "c" (data: rawptr, width, height: c.uint, pitch: c.size_t) {
 	context = retro.ctx
+	if data != nil do retro.shown = true
 	if data == RETRO_HW_FRAME_BUFFER_VALID {
 		rhw.frame = true
 		retro.frame_w, retro.frame_h = i32(width), i32(height)
@@ -1218,6 +1505,15 @@ retro_osd :: proc(format: string, args: ..any) {
 	retro.osd_until = rl.GetTime() + 3
 }
 
+// What the core has to say (SET_MESSAGE), on screen; `keep`: as the reason, should the game not start.
+retro_core_message :: proc(msg: cstring, keep := true) {
+	if keep {
+		delete(retro.core_msg)
+		retro.core_msg = strings.clone(string(msg))
+	}
+	if !retro.osd_mute do retro_osd("%s", msg)
+}
+
 retro_draw_osd :: proc(w, h: f32) {
 	if v := emu_get(.Speed); v != EMU_SPEED_NORMAL && !retro_free_running() {
 		// top left: >> 3x (fast forward) or || 0.5x (slow motion)
@@ -1299,6 +1595,7 @@ Pause_Item :: enum {
 	Save_State,
 	Load_State,
 	Suspend,
+	Touch, // PS Vita
 	Emu_Settings,
 	Quit,
 }
@@ -1310,6 +1607,7 @@ PAUSE_ITEM_ICONS := [Pause_Item]Menu_Icon {
 	.Save_State   = .Save,
 	.Load_State   = .Load,
 	.Suspend      = .Pause,
+	.Touch        = .Pointer,
 	.Emu_Settings = .Settings,
 	.Quit         = .Power,
 }
@@ -1321,6 +1619,7 @@ PAUSE_ITEM_LABELS := [Pause_Item]string {
 	.Save_State   = "Save State",
 	.Load_State   = "Load State",
 	.Suspend      = "Suspend",
+	.Touch        = "Touch Screen: Off",
 	.Emu_Settings = "Emulation Settings",
 	.Quit         = "Quit Game",
 }
@@ -1330,8 +1629,10 @@ PAUSE_ITEMS_NONE := [?]Pause_Item{.Resume, .Emu_Settings, .Quit}
 PAUSE_ITEMS_SUSPEND := [?]Pause_Item{.Resume, .Suspend, .Emu_Settings, .Quit}
 PAUSE_ITEMS_QUICK := [?]Pause_Item{.Resume, .Quick_Save, .Quick_Load, .Suspend, .Emu_Settings, .Quit}
 PAUSE_ITEMS_FREE := [?]Pause_Item{.Resume, .Save_State, .Load_State, .Suspend, .Emu_Settings, .Quit}
+PAUSE_ITEMS_TOUCH := [?]Pause_Item{.Resume, .Touch, .Emu_Settings, .Quit} // PS Vita, Switch: no save states
 
 retro_pause_items :: proc() -> []Pause_Item {
+	if retro_touch_platform(boot_platform) do return PAUSE_ITEMS_TOUCH[:]
 	switch retro.save_mode {
 	case .None:    return PAUSE_ITEMS_NONE[:]
 	case .Suspend: return PAUSE_ITEMS_SUSPEND[:]
@@ -1359,11 +1660,16 @@ retro_pause_menu :: proc(g: ^Game) {
 	// Overlay owns the pad: drop the last in-game snapshot so a core that
 	// samples input while we are paused cannot see the A/B that closes us.
 	retro.joy, retro.analog, retro.trigger = {}, {}, {}
+	retro_rumble_stop()
 	sfx_click()
 	app.pause_sel = 0
 	app.pause_t = 0
+	// the virtual cursor rests while the overlay is up: the pad drives the overlay as usual
+	cursor := vcursor.on
+	if cursor do vcursor_suspend(true)
+	defer if cursor do vcursor_suspend(false)
 	sub := g.tags
-	speeds := !retro_free_running() // RPCS3 runs on its own clock
+	speeds := !retro_free_running() // RPCS3 and xemu run on their own clock
 	items := retro_pause_items()
 	labels := make([]string, len(items))
 	defer delete(labels)
@@ -1374,6 +1680,7 @@ retro_pause_menu :: proc(g: ^Game) {
 		labels[i] = PAUSE_ITEM_LABELS[it]
 		icons[i] = PAUSE_ITEM_ICONS[it]
 		if it == .Emu_Settings do emu_item = i
+		if it == .Touch && cursor do labels[i] = "Touch Screen: On"
 	}
 	// Quicksave mode shows the quicksave's screenshot beside the menu
 	thumb: rl.Texture2D
@@ -1416,7 +1723,7 @@ retro_pause_menu :: proc(g: ^Game) {
 					thumb, has_thumb = load_texture_smooth(retro_slot_path(0, "png"), THUMB_W)
 					sfx_click()
 				} else {
-					sub = "Couldn't save state"
+					sub = retro_state_refused("Couldn't save state")
 					sfx_back()
 				}
 			case .Quick_Load:
@@ -1442,8 +1749,27 @@ retro_pause_menu :: proc(g: ^Game) {
 					retro.quit = true
 					return
 				}
-				sub = "Couldn't suspend this game"
+				sub = retro_state_refused("Couldn't suspend this game")
 				sfx_back()
+			case .Touch: // back to the game either way: on = to touch, off = to play with the pad
+				sfx_click()
+				if cursor {
+					cursor = false
+					vcursor_suspend(false)
+					vcursor_set(false) // closes its keyboard
+					retro_osd("Touch screen off")
+				} else {
+					vcursor_set(true)
+					// starts on the picture: A clicks whatever is under the pointer
+					_, _, dst, ok := retro_frame_layout(f32(rl.GetScreenWidth()), f32(rl.GetScreenHeight()))
+					if ok && !rl.CheckCollisionPointRec(rl.GetMousePosition(), dst) {
+						rl.SetMousePosition(i32(dst.x + dst.width / 2), i32(dst.y + dst.height / 2))
+					}
+					if boot_platform == .VITA do retro_osd("Left stick points, A touches the screen, B the back. Home: turn it off")
+					else if boot_platform == .PS4 do retro_osd("Left stick points, A touches the touchpad, B presses it. Home: turn it off")
+					else do retro_osd("Left stick points, A touches the screen. Home: turn it off")
+				}
+				return
 			case .Emu_Settings:
 				emu_menu_run_in_game()
 				if retro.quit do return
@@ -1638,7 +1964,7 @@ retro_slots_menu :: proc(game: ^Game, save: bool) -> bool {
 			msg = fmt.bprintf(msg_buf[:], "Saved to slot %d", slot)
 			sfx_click()
 		} else {
-			msg = "Couldn't save state"
+			msg = retro_state_refused("Couldn't save state")
 			sfx_back()
 		}
 
@@ -1742,9 +2068,14 @@ retro_update_input :: proc() {
 	// Connected pads fill ports in order, whatever index raylib gave them. With the virtual cursor
 	// on (vcursor.odin) the pad is the mouse: the game gets no pad input.
 	vcursor_update()
-	port := 0
+	port, xpads := 0, 0
+	retro.rumble_pad = -1
 	for p in 0 ..< i32(MAX_PADS) {
 		if vcursor.on || !rl.IsGamepadAvailable(p) do continue
+		if pad_is_xinput(p) {
+			retro.rumble_pad[port] = xpads
+			xpads += 1
+		}
 		lt := trigger_axis(rl.GetGamepadAxisMovement(p, .LEFT_TRIGGER))
 		rt := trigger_axis(rl.GetGamepadAxisMovement(p, .RIGHT_TRIGGER))
 		combo_guard_step(p)
@@ -1854,6 +2185,73 @@ combo_guard_step :: proc(p: i32) {
 	}
 }
 
+// ---------------------------------------------------------------------------
+// Rumble. Only the Xbox, Xbox 360 and PS3 cores get it so far (ENV_GET_RUMBLE_INTERFACE): raylib can't drive the motors on
+// the desktop, so it goes to XInput. The core speaks up only when a motor changes, so what it wants
+// is kept: the pause menu stops the motors and the next frame of the game sets them again.
+
+// GLFW names XInput pads itself: "Xbox Controller", "Wireless Xbox Controller", "XInput ...". It
+// finds them in XInput's own order, so the n-th one here is the n-th connected one there.
+pad_is_xinput :: proc(p: i32) -> bool {
+	name := string(rl.GetGamepadName(p))
+	return strings.contains(name, "Xbox Controller") || strings.contains(name, "XInput")
+}
+
+retro_set_rumble_state :: proc "c" (port: c.uint, effect: c.int, strength: u16) -> bool {
+	if port >= 4 || effect < 0 || effect > 1 do return false
+	retro.rumble[port][effect] = strength
+	return true
+}
+
+retro_rumble_update :: proc() {
+	for port in 0 ..< 4 {
+		if retro.rumble[port] == retro.rumble_sent[port] || retro.rumble_pad[port] < 0 do continue
+		platforms.pad_rumble(retro.rumble_pad[port], retro.rumble[port][0], retro.rumble[port][1])
+		retro.rumble_sent[port] = retro.rumble[port]
+	}
+}
+
+retro_rumble_stop :: proc() {
+	for port in 0 ..< 4 {
+		if retro.rumble_sent[port] == {} do continue
+		if retro.rumble_pad[port] >= 0 do platforms.pad_rumble(retro.rumble_pad[port], 0, 0)
+		retro.rumble_sent[port] = {}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Touch screens (PS Vita, Switch) and the PS4 pad's touchpad: the mouse over the picture is a finger, left
+// button = the screen or touchpad, right button = the Vita's rear touchpad, or the PS4's pressed down (the core
+// reads that one as port 2's pointer). From a pad: Touch Screen in
+// the pause menu turns the virtual cursor on (vcursor.odin), whose A and B are those buttons.
+
+Retro_Touch :: struct {
+	down: bool,
+	x, y: i16, // libretro pointer coordinates: -0x7fff..0x7fff over the picture
+}
+
+retro_touch_platform :: proc(p: Retro_Platform) -> bool {
+	return p == .VITA || p == .SWITCH || p == .PS4
+}
+
+retro_update_touch :: proc() {
+	if !retro_touch_platform(boot_platform) do return
+	_, _, dst, ok := retro_frame_layout(f32(rl.GetScreenWidth()), f32(rl.GetScreenHeight()))
+	if !ok || dst.width <= 0 || dst.height <= 0 {
+		retro.touch = {}
+		return
+	}
+	m := rl.GetMousePosition()
+	inside := rl.CheckCollisionPointRec(m, dst)
+	axis :: proc(v: f32) -> i16 {return i16((clamp(v, 0, 1) * 2 - 1) * 0x7fff)}
+	for button, i in ([2]rl.MouseButton{.LEFT, .RIGHT}) {
+		t := &retro.touch[i]
+		// starts on the picture; a drag may leave it, held at the edge
+		t.down = rl.IsMouseButtonDown(button) && (inside || t.down)
+		if t.down do t.x, t.y = axis((m.x - dst.x) / dst.width), axis((m.y - dst.y) / dst.height)
+	}
+}
+
 retro_input_poll :: proc "c" () {}
 
 retro_input_state :: proc "c" (port, device, index, id: c.uint) -> i16 {
@@ -1871,6 +2269,14 @@ retro_input_state :: proc "c" (port, device, index, id: c.uint) -> i16 {
 			return 0
 		}
 		if index <= 1 && id <= 1 do return retro.analog[port][index][id]
+	case RETRO_DEVICE_POINTER: // consoles with a touch screen (retro_update_touch)
+		if port > 1 || index != 0 || !retro.touch[port].down do return 0
+		switch id {
+		case RETRO_DEVICE_ID_POINTER_X:       return retro.touch[port].x
+		case RETRO_DEVICE_ID_POINTER_Y:       return retro.touch[port].y
+		case RETRO_DEVICE_ID_POINTER_PRESSED: return 1
+		case RETRO_DEVICE_ID_POINTER_COUNT:   return 1
+		}
 	}
 	return 0
 }
@@ -1921,26 +2327,84 @@ retro_suspend_path :: proc() -> string {
 	return fmt.tprintf("%s.suspend.state", retro.state_base)
 }
 
+STATE_WAIT :: 4 * time.Second
+PS3_STATE_HEADER :: 32 // "RPCS3LR1", the length of what follows, the title id
+
+// The core's serialize (save) / unserialize. xemu refuses both within a second of the game's last hard
+// disk write (the disk isn't part of the state) and nothing else tells: the game then runs on, with
+// no input, until the core takes it. Its clock stands still between frames, so waiting alone won't do.
+retro_state_try :: proc(buf: []byte, save: bool) -> bool {
+	attempt :: proc(buf: []byte, save: bool) -> bool {
+		retro_hw_begin()
+		defer retro_hw_end()
+		if save do return retro.core.serialize(raw_data(buf), c.size_t(len(buf)))
+		return retro.core.unserialize(raw_data(buf), c.size_t(len(buf)))
+	}
+	if attempt(buf, save) do return true
+	if boot_platform != .XBOX do return false
+	retro.joy, retro.analog, retro.trigger = {}, {}, {}
+	retro.osd_mute = true // "State not saved": it is about to be
+	defer retro.osd_mute = false
+	start := time.tick_now()
+	next := start
+	for n := 1; time.tick_since(start) < STATE_WAIT; n += 1 {
+		retro_run_frame()
+		retro_pace(&next)
+		if n % 6 == 0 && attempt(buf, save) {
+			retro_run_frame() // the refusals' message comes with the next frame: while still muted
+			retro_rumble_stop()
+			return true
+		}
+	}
+	retro_rumble_stop()
+	return false
+}
+
+// What the menus say when a state wasn't saved: after STATE_WAIT the only thing in an Xbox game's way
+// is that it is still writing to its hard disk. RPCS3 has several reasons, and its core names the one
+// (a copy: the menus show it for many frames).
+retro_state_refused :: proc(other: string) -> string {
+	#partial switch boot_platform {
+	case .XBOX: return "The game is busy saving: try again in a moment"
+	case .PS3:  if retro.core_msg != "" do return fmt.bprint(retro.refused_buf[:], retro.core_msg)
+	}
+	return other
+}
+
 retro_save_state_file :: proc(path: string) -> bool {
 	size := int(retro.core.serialize_size())
 	if size <= 0 do return false
 	buf := make([]byte, size)
 	defer delete(buf)
-	retro_hw_begin()
-	ok := retro.core.serialize(raw_data(buf), c.size_t(size))
-	retro_hw_end()
-	if !ok || os.write_entire_file(path, buf) != nil do return false
+	delete(retro.core_msg)
+	retro.core_msg = "" // a refusal's reason, not an earlier message (retro_state_refused)
+	if !retro_state_try(buf, true) do return false
+	if os.write_entire_file(path, retro_state_trim(buf)) != nil do return false
 	mods_save_state(path)
 	return true
+}
+
+// xemu asks for 139 MB, room for every case, and a state fills about half: the empty end isn't written.
+// The core finds its way by the lengths in the state's header; what follows the data is a short name
+// padded with zeros, hence the page kept after the last byte in use.
+// RPCS3's core can't tell the size beforehand and asks for a gigabyte: its header has the real one.
+retro_state_trim :: proc(buf: []byte) -> []byte {
+	if boot_platform == .PS3 {
+		if len(buf) < PS3_STATE_HEADER || string(buf[:8]) != "RPCS3LR1" do return buf
+		size := endian.unchecked_get_u64le(buf[8:])
+		return size <= u64(len(buf) - PS3_STATE_HEADER) ? buf[:PS3_STATE_HEADER + int(size)] : buf
+	}
+	if boot_platform != .XBOX do return buf
+	n := len(buf)
+	for n > 0 && buf[n - 1] == 0 do n -= 1
+	return buf[:min(n + 4096, len(buf))]
 }
 
 retro_load_state_file :: proc(path: string) -> bool {
 	data, err := os.read_entire_file(path, context.allocator)
 	if err != nil do return false
 	defer delete(data)
-	retro_hw_begin()
-	defer retro_hw_end()
-	if !retro.core.unserialize(raw_data(data), c.size_t(len(data))) do return false
+	if !retro_state_try(data, false) do return false
 	retro.boot_frames = BOOT_DONE
 	mods_load_state(path)
 	return true
@@ -2279,12 +2743,12 @@ retro_environment :: proc "c" (cmd: c.uint, data: rawptr) -> bool {
 	case ENV_GET_OVERSCAN: (^bool)(data)^ = false
 	case ENV_SET_MESSAGE:
 		m := (^Retro_Message)(data)
-		retro_osd("%s", string(m.msg))
+		retro_core_message(m.msg)
 	case ENV_SET_MESSAGE_EXT:
 		m := (^Retro_Message_Ext)(data)
-		if m.target != 2 do retro_osd("%s", string(m.msg)) // 2 = log only
+		if m.target != 2 do retro_core_message(m.msg, m.type != 3) // target 2 = log only, type 3 = progress
 	case ENV_GET_MESSAGE_INTERFACE_VERSION: (^c.uint)(data)^ = 1
-	case ENV_SHUTDOWN: retro.quit = true
+	case ENV_SHUTDOWN: retro.quit, retro.core_closed = true, true
 	case ENV_GET_SYSTEM_DIRECTORY: (^cstring)(data)^ = retro.system_dir_c
 	case ENV_GET_SAVE_DIRECTORY: (^cstring)(data)^ = retro.saves_dir_c
 	case ENV_GET_CORE_ASSETS_DIRECTORY: (^cstring)(data)^ = retro.assets_dir_c
@@ -2295,7 +2759,10 @@ retro_environment :: proc "c" (cmd: c.uint, data: rawptr) -> bool {
 		retro.pixel_format = f
 	case ENV_SET_HW_RENDER: return retro_hw_request((^HW_Render_Callback)(data))
 	case ENV_GET_PREFERRED_HW_RENDER: (^c.uint)(data)^ = c.uint(HW_Context_Type.OPENGL)
-	case ENV_GET_CURRENT_SOFTWARE_FRAMEBUFFER, ENV_GET_RUMBLE_INTERFACE: return false
+	case ENV_GET_CURRENT_SOFTWARE_FRAMEBUFFER: return false
+	case ENV_GET_RUMBLE_INTERFACE:
+		if boot_platform != .XBOX && boot_platform != .X360 && boot_platform != .PS3 && boot_platform != .SWITCH && boot_platform != .PS4 do return false
+		(^Rumble_Interface)(data).set_rumble_state = retro_set_rumble_state
 	case ENV_GET_VFS_INTERFACE:
 		info := (^Vfs_Interface_Info)(data)
 		if info.required_interface_version > 3 do return false
@@ -2380,7 +2847,14 @@ retro_environment :: proc "c" (cmd: c.uint, data: rawptr) -> bool {
 		if data != nil do (^c.int)(data)^ = 3
 	case ENV_GET_FASTFORWARDING: (^bool)(data)^ = false
 	case ENV_GET_TARGET_REFRESH_RATE: (^f32)(data)^ = f32(retro.av.timing.fps)
-	case ENV_GET_THROTTLE_STATE: (^Throttle_State)(data)^ = {mode = 0, rate = f32(retro.av.timing.fps)}
+	case ENV_GET_THROTTLE_STATE:
+		state := Throttle_State{mode = THROTTLE_NONE, rate = f32(retro.av.timing.fps)}
+		// Xenia's and Eden's games go by a clock, which follows the speed it is told here. The other cores
+		// go by the frames they run: they are always told normal speed, so none skips or drops its own.
+		if speed := emu_speed(); (boot_platform == .X360 || boot_platform == .SWITCH) && speed != 1 {
+			state = {mode = speed > 1 ? THROTTLE_FAST_FORWARD : THROTTLE_SLOW_MOTION, rate = f32(retro.av.timing.fps * speed)}
+		}
+		(^Throttle_State)(data)^ = state
 	case ENV_GET_SAVESTATE_CONTEXT:
 		if data != nil do (^c.int)(data)^ = 0
 	case ENV_GET_JIT_CAPABLE:
@@ -2469,6 +2943,7 @@ RETRO_DEVICE_MASK       :: (1 << RETRO_DEVICE_TYPE_SHIFT) - 1
 RETRO_DEVICE_NONE       :: 0
 RETRO_DEVICE_JOYPAD     :: 1
 RETRO_DEVICE_ANALOG     :: 5
+RETRO_DEVICE_POINTER    :: 6
 
 RETRO_DEVICE_ID_JOYPAD_B      :: 0
 RETRO_DEVICE_ID_JOYPAD_Y      :: 1
@@ -2491,6 +2966,10 @@ RETRO_DEVICE_ID_JOYPAD_MASK   :: 256
 RETRO_DEVICE_INDEX_ANALOG_LEFT   :: 0
 RETRO_DEVICE_INDEX_ANALOG_RIGHT  :: 1
 RETRO_DEVICE_INDEX_ANALOG_BUTTON :: 2
+RETRO_DEVICE_ID_POINTER_X        :: 0
+RETRO_DEVICE_ID_POINTER_Y        :: 1
+RETRO_DEVICE_ID_POINTER_PRESSED  :: 2
+RETRO_DEVICE_ID_POINTER_COUNT    :: 3
 RETRO_DEVICE_ID_ANALOG_X         :: 0
 RETRO_DEVICE_ID_ANALOG_Y         :: 1
 
@@ -2703,6 +3182,10 @@ Throttle_State :: struct {
 	mode: c.uint,
 	rate: f32,
 }
+
+THROTTLE_NONE         :: 0
+THROTTLE_FAST_FORWARD :: 2
+THROTTLE_SLOW_MOTION  :: 3
 
 // Covers both retro_disk_control_callback and retro_disk_control_ext_callback;
 // the ext fields are only valid when the core used the EXT interface.

@@ -669,7 +669,7 @@ function Gui_TextInput(id, r, text, placeholder, o)
 				Play_Sfx("click")
 			end
 			use_dir()
-			if inp.b or enter or (inp.a and G.osk_sel == OSK_DONE) then
+			if (inp.b and not bs) or enter or (inp.a and G.osk_sel == OSK_DONE) then -- (Backspace is B too)
 				G.editing = nil
 				submitted = true
 				G.b_used = true

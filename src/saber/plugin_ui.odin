@@ -193,7 +193,7 @@ plugin_view_play_pending :: proc() -> bool {
 	// as the library scan makes it (scan_rom_dir): a Switch dump's title ID (switch_info), and no
 	// hashing of an external emulator's multi-GB image
 	serial := plat == .SWITCH ? switch_info(fi).title_id : ""
-	plugin_rom_game = rom_game(fi, pview.name != "" ? pview.name : "Plugin", plat, serial, hash = !platform_external(plat))
+	plugin_rom_game = rom_game(fi, pview.name != "" ? pview.name : "Plugin", plat, serial, hash = !platform_has_app(plat))
 	game_load_art(&plugin_rom_game)
 	play_game(&plugin_rom_game)
 	return true

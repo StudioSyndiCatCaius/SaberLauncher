@@ -827,8 +827,9 @@ copy_draw_progress :: proc(g: ^Game, msg: string, t: f32) -> bool {
 
 // ======== retro_ps3 ========
 
-// PS3 decrypted .iso images. The RPCS3 core refuses .iso paths and only boots extracted games
-// (a folder holding PS3_GAME/USRDIR/EBOOT.BIN), so the image's files are copied once into
+// PS3 decrypted .iso images for an RPCS3 core that refuses .iso paths (it doesn't list the extension:
+// retro_play) and only boots extracted games (a folder holding PS3_GAME/USRDIR/EBOOT.BIN): the image's
+// files are copied once into
 // APP/libretro/system/rpcs3/games/<TITLE_ID>/ (RPCS3's own /games/ folder for disc games) and
 // booted from there. Its PS3_ISO file records the image (path|size|mtime) the copy came from;
 // another image of the same title replaces it. One copy per title is kept.

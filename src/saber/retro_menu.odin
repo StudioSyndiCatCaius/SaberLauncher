@@ -316,7 +316,8 @@ emu_core_label :: proc(name: string) -> string {
 	return strings.trim_suffix(strings.trim_suffix(name, ".dll"), "_libretro")
 }
 
-// Which RETRO_CORES candidates exist on disk; refreshed when the menu opens.
+// Which RETRO_CORES candidates exist on disk; refreshed when the library is scanned, the menu opens and
+// a game starts.
 emu_installed: [Retro_Platform]u32
 
 emu_scan_cores :: proc() {
@@ -337,7 +338,7 @@ emu_platforms :: proc() -> []Retro_Platform {
 	@(static) list: [len(Retro_Platform)]Retro_Platform
 	@(static) n: int
 	if n == 0 {
-		for p in Retro_Platform do if p != .None && !platform_external(p) {
+		for p in Retro_Platform do if len(RETRO_CORES[p]) > 0 {
 			list[n] = p
 			n += 1
 		}
@@ -345,13 +346,14 @@ emu_platforms :: proc() -> []Retro_Platform {
 	return list[:n]
 }
 
-EMU_MAKERS := [?]string{"Nintendo", "Sony", "Sega", "Other"}
+EMU_MAKERS := [?]string{"Nintendo", "Sony", "Sega", "Microsoft", "Other"}
 
 emu_maker :: proc(p: Retro_Platform) -> string {
 	#partial switch p {
-	case .PS1, .PS2, .PSP, .PS3, .VITA: return "Sony"
+	case .PS1, .PS2, .PSP, .PS3, .VITA, .PS4: return "Sony"
 	case .GB, .GBC, .GBA, .NES, .SNES, .N64, .NDS, .GC, .WII, .N3DS, .SWITCH: return "Nintendo"
 	case .MD, .SMS, .GG, .DC: return "Sega"
+	case .XBOX, .X360: return "Microsoft"
 	}
 	return "Other"
 }
@@ -2004,7 +2006,7 @@ emu_mapping_summary :: proc(c: ^Emu_Controls) -> (string, bool) {
 emu_playstation :: proc() -> bool {
 	if !emu_game.active do return false
 	#partial switch emu_game.platform {
-	case .PS1, .PS2, .PSP, .PS3, .VITA: return true
+	case .PS1, .PS2, .PSP, .PS3, .VITA, .PS4: return true
 	}
 	return false
 }

@@ -1399,6 +1399,20 @@ url_image :: proc(url: string) -> (rl.Texture2D, bool) {
 	return {}, false
 }
 
+// Where url_image is with a picture, without asking for it: "ready", "loading", "failed", or "" = never
+// asked for (or dropped again).
+url_image_state :: proc(url: string) -> string {
+	sync.guard(&url_imgs_lock)
+	e, found := url_imgs[url]
+	if !found do return ""
+	switch e.state {
+	case .Ready:             return "ready"
+	case .Pending, .Decoded: return "loading"
+	case .Failed:            return "failed"
+	}
+	return ""
+}
+
 url_img_worker :: proc() {
 	context = runtime.default_context()
 	platforms.thumbs_com_init()
@@ -1426,23 +1440,62 @@ url_img_worker :: proc() {
 	}
 }
 
-url_img_fetch :: proc(url: string, gen: u64, seq: u64) -> (rl.Image, bool) {
-	r := Http_Request{url = url, gen = gen}
-	body := make([dynamic]u8)
-	defer delete(body)
-	ok := http_fetch(&r, &body)
-	delete(r.err)
-	if !ok || r.status != 200 || len(body) < 8 do return {}, false
-	b := body[:]
-	ext := ""
+// What kind of picture the bytes are, as a file extension; "" = none (an error page, say).
+picture_ext :: proc(b: []u8) -> string {
 	switch {
-	case b[0] == 0x89 && b[1] == 'P' && b[2] == 'N' && b[3] == 'G': ext = ".png"
-	case b[0] == 0xFF && b[1] == 0xD8:                              ext = ".jpg"
-	case b[0] == 'G' && b[1] == 'I' && b[2] == 'F':                 ext = ".gif"
-	case b[0] == 'B' && b[1] == 'M':                                ext = ".bmp"
-	case len(b) > 12 && string(b[0:4]) == "RIFF" && string(b[8:12]) == "WEBP": ext = ".webp"
-	case: return {}, false // not a picture (an error page, say)
+	case len(b) < 8:
+	case b[0] == 0x89 && b[1] == 'P' && b[2] == 'N' && b[3] == 'G': return ".png"
+	case b[0] == 0xFF && b[1] == 0xD8:                              return ".jpg"
+	case b[0] == 'G' && b[1] == 'I' && b[2] == 'F':                 return ".gif"
+	case b[0] == 'B' && b[1] == 'M':                                return ".bmp"
+	case len(b) > 12 && string(b[0:4]) == "RIFF" && string(b[8:12]) == "WEBP": return ".webp"
 	}
+	return ""
+}
+
+// GitHub's raw files give a symbolic link as text, the name of the file it stands for: many of libretro's
+// covers are one to another release's. The address of that file (temp), "" = it isn't one.
+picture_link :: proc(url: string, b: []u8) -> string {
+	name := string(b)
+	if !strings.has_prefix(url, "https://raw.githubusercontent.com/") || len(name) > 300 || strings.contains_any(name, "/\\\n") do return ""
+	if !strings.has_suffix(name, ".png") && !strings.has_suffix(name, ".jpg") do return ""
+	sb := strings.builder_make(context.temp_allocator)
+	strings.write_string(&sb, url[:strings.last_index_byte(url, '/') + 1])
+	for c in b {
+		switch c {
+		case 'a' ..= 'z', 'A' ..= 'Z', '0' ..= '9', '-', '_', '.', '~': strings.write_byte(&sb, c)
+		case: fmt.sbprintf(&sb, "%%%02X", c)
+		}
+	}
+	return strings.to_string(sb)
+}
+
+// A picture's bytes and their picture_ext, on a worker thread. The caller deletes body; ok = false: none.
+picture_fetch :: proc(url: string, gen: u64) -> (body: [dynamic]u8, ext: string, ok: bool) {
+	at := url
+	for _ in 0 ..< 3 {
+		clear(&body)
+		r := Http_Request{url = at, gen = gen}
+		fetched := http_fetch(&r, &body)
+		delete(r.err)
+		if !fetched || r.status != 200 do break
+		// the link first: a name can start like a picture ("BMX...")
+		if link := picture_link(at, body[:]); link != "" {
+			at = link
+			continue
+		}
+		if ext = picture_ext(body[:]); ext != "" do return body, ext, true
+		break
+	}
+	delete(body)
+	return nil, "", false
+}
+
+url_img_fetch :: proc(url: string, gen: u64, seq: u64) -> (rl.Image, bool) {
+	body, ext, ok := picture_fetch(url, gen)
+	if !ok do return {}, false
+	defer delete(body)
+	b := body[:]
 	if ext == ".png" {
 		img := rl.LoadImageFromMemory(".png", raw_data(b), i32(len(b)))
 		if img.data == nil do return {}, false
