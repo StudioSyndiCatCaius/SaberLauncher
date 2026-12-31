@@ -144,11 +144,11 @@ render_sticker :: proc(m: ^My_Game, c: ^Burn_Config, dpi: f32 = STICKER_DPI) -> 
 			if fill {
 				s := max(box.width / aw, box.height / ah)
 				sw, sh := box.width / s, box.height / s
-				rl.ImageDrawImagePro(&img, art, {(aw - sw) / 2, (ah - sh) / 2, sw, sh}, box, {}, 0, rl.WHITE)
+				image_draw_part(&img, art, {(aw - sw) / 2, (ah - sh) / 2, sw, sh}, box)
 			} else {
 				s := min(box.width / aw, box.height / ah)
 				dw, dh := aw * s, ah * s
-				rl.ImageDrawImagePro(&img, art, {0, 0, aw, ah}, {box.x + (box.width - dw) / 2, box.y + (box.height - dh) / 2, dw, dh}, {}, 0, rl.WHITE)
+				image_draw_part(&img, art, {0, 0, aw, ah}, {box.x + (box.width - dw) / 2, box.y + (box.height - dh) / 2, dw, dh})
 			}
 			drew = true
 		}
@@ -315,4 +315,13 @@ print_case_cover :: proc(m: ^My_Game, c: ^Burn_Config) -> string {
 // TODO: printable spine / top label for the case.
 print_case_label :: proc(m: ^My_Game, c: ^Burn_Config) -> string {
 	return "Case label printing isn't implemented yet"
+}
+
+// Draws a part of src into dst. raylib 6.2 (newer Odin) renamed ImageDraw to ImageDrawImagePro.
+image_draw_part :: proc(dst: ^rl.Image, src: rl.Image, from, to: rl.Rectangle) {
+	when rl.VERSION_MAJOR > 6 || rl.VERSION_MINOR >= 2 {
+		rl.ImageDrawImagePro(dst, src, from, to, {}, 0, rl.WHITE)
+	} else {
+		rl.ImageDraw(dst, src, from, to, rl.WHITE)
+	}
 }

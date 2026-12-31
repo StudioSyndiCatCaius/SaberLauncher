@@ -112,7 +112,7 @@ pick_files :: proc(filter: string, multi := true, start_dir := "") -> []string {
 		lStructSize = size_of(win.OPENFILENAMEW),
 		hwndOwner   = win.HWND(rl.GetWindowHandle()),
 		lpstrFilter = wp(filter_w(filter)),
-		lpstrFile   = raw_data(buf),
+		lpstrFile   = cast(type_of(win.OPENFILENAMEW{}.lpstrFile))raw_data(buf), // its type differs between Odin versions
 		nMaxFile    = u32(len(buf)),
 		Flags       = OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER | (multi ? OFN_ALLOWMULTISELECT : 0),
 	}

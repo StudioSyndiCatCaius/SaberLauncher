@@ -271,7 +271,7 @@ n3ds_card_image :: proc(smdh: []byte) -> (rl.Image, bool) {
 	img := rl.GenImageGradientLinear(400, 240, 0, top, bot)
 	big := rl.ImageCopy(icon)
 	rl.ImageResize(&big, 144, 144)
-	rl.ImageDrawImagePro(&img, big, {0, 0, 144, 144}, {128, 48, 144, 144}, {}, 0, rl.WHITE)
+	image_draw_part(&img, big, {0, 0, 144, 144}, {128, 48, 144, 144})
 	rl.UnloadImage(big)
 	return img, true
 }
@@ -2177,4 +2177,13 @@ n3ds_banner_draw :: proc(path: string, r: rl.Rectangle, alpha: f32 = 1, vignette
 	if use_shine do rl.EndShaderMode()
 	rl.EndBlendMode()
 	return true
+}
+
+// Draws a part of src into dst. raylib 6.2 (newer Odin) renamed ImageDraw to ImageDrawImagePro.
+image_draw_part :: proc(dst: ^rl.Image, src: rl.Image, from, to: rl.Rectangle) {
+	when rl.VERSION_MAJOR > 6 || rl.VERSION_MINOR >= 2 {
+		rl.ImageDrawImagePro(dst, src, from, to, {}, 0, rl.WHITE)
+	} else {
+		rl.ImageDraw(dst, src, from, to, rl.WHITE)
+	}
 }
